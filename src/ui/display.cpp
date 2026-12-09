@@ -11,7 +11,9 @@
 #include "hid/typer.h"
 #include "hid/usb_hid.h"
 #include "monitor/pc_monitor.h"
+#include "net/ntp_clock.h"
 #include "net/wifi_mgr.h"
+#include "sensor/temp_sensor.h"
 #include "settings/app_settings.h"
 #include "storage/storage.h"
 
@@ -20,7 +22,6 @@ namespace {
 
 constexpr int W = cfg::LCD_WIDTH;   // 240
 constexpr int H = cfg::LCD_HEIGHT;  // 135
-constexpr int kCharsSize2 = W / 12;
 
 constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
   return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -90,6 +91,13 @@ uint16_t tempColor(int16_t t) {
   if (t >= 82) return kRed;
   if (t >= 65) return kAmber;
   return kGreen;
+}
+
+uint16_t roomTempColor(float c) {
+  if (c < 18.0f) return kCyan;
+  if (c < 25.5f) return kGreen;
+  if (c < 29.0f) return kAmber;
+  return kRed;
 }
 
 uint16_t loadColor(int16_t pct, uint16_t base) {
@@ -190,9 +198,6 @@ void drawHeader(const char* leftTitle, const pcmon::Telemetry& t, uint8_t page, 
   // Kropka statusu online/offline
   g.fillCircle(7, 8, 3, isOnline ? kGreen : kRed);
 
-  // Tytuł po lewej
-  text(15, 5, 1, kFg, fit(String(leftTitle), 16));
-
   // Kropki stron w prawym górnym rogu (x = 200..232)
   for (uint8_t i = 0; i < pcmon::kPageCount; ++i) {
     const int cx = W - 40 + i * 8;
@@ -216,11 +221,35 @@ void drawHeader(const char* leftTitle, const pcmon::Telemetry& t, uint8_t page, 
   }
 
   // Zegar w nagłówku (gdy jest miejsce i to nie ekran Zegara ani Poczty)
-  if (page != 3 && page != 4 && t.timeStr[0] && rightCursor >= 145) {
-    String hhmm = String(t.timeStr);
-    if (hhmm.length() >= 5) hhmm = hhmm.substring(0, 5);
-    textRight(rightCursor, 5, 1, kMute, hhmm);
+  if (page != 3 && page != 4 && rightCursor >= 140) {
+    String hhmm;
+    if (t.timeStr[0]) {
+      hhmm = String(t.timeStr);
+    } else {
+      const ntpclock::LocalTime lt = ntpclock::now();
+      if (lt.valid) hhmm = String(lt.timeStr);
+    }
+    if (hhmm.length() >= 5) {
+      hhmm = hhmm.substring(0, 5);
+      textRight(rightCursor, 5, 1, kMute, hhmm);
+      rightCursor -= static_cast<int>(hhmm.length()) * 6 + 6;
+    }
   }
+
+  // Temperatura pokoju z DS18B20 obok czasu (poza ekranem Poczty, gdzie jest odznaka DND)
+  if (page != 4 && rightCursor >= 100) {
+    const tempsensor::Reading tr = tempsensor::reading();
+    if (tr.valid) {
+      char tbuf[12];
+      snprintf(tbuf, sizeof(tbuf), "%.1fC", tr.tempC);
+      textRight(rightCursor, 5, 1, roomTempColor(tr.tempC), tbuf);
+      rightCursor -= static_cast<int>(strlen(tbuf)) * 6 + 6;
+    }
+  }
+
+  // Tytuł po lewej – dopasowany do wolnego miejsca przed temperaturą/zegarem
+  const int maxTitle = std::max(4, (rightCursor - 18) / 6);
+  text(15, 5, 1, kFg, fit(String(leftTitle), static_cast<size_t>(maxTitle)));
 }
 
 // --- Widok 0: KOKPIT (CPU, GPU, RAM + pasek sieci/wentylatora) --------------
@@ -542,14 +571,73 @@ void drawPageMail(const pcmon::Telemetry& t) {
   }
 }
 
-void drawMonitorOffline(const pcmon::Telemetry& t, uint8_t page) {
-  drawHeader("MONITOR PC", t, page, false);
-  text(8, 28, 2, kAmber, "Czekam na PC...");
-  text(8, 54, 1, kFg, "Uruchom pc_agent/kbemu_monitor.py");
-  text(8, 68, 1, kMute, "Transport: USB COM lub HTTP POST");
-  String ip = wifimgr::staConnected() ? wifimgr::staIp() : wifimgr::apIp();
-  text(8, 86, 2, kCyan, ip);
-  text(8, 118, 1, kMute, "BOOT 1s = powrot do KB-Emu");
+void drawClockScreen(bool waitingForPc) {
+  Adafruit_GFX& g = gfx();
+  g.fillScreen(kBg);
+
+  const ntpclock::LocalTime lt = ntpclock::now();
+  const tempsensor::Reading tr = tempsensor::reading();
+  const bool sta = wifimgr::staConnected();
+
+  // Pasek nagłówka (y = 0..17) – spójny z pozostałymi trybami
+  g.fillRect(0, 0, W, 17, kCard);
+  g.drawFastHLine(0, 17, W, kBorder);
+  g.fillCircle(7, 8, 3, waitingForPc ? kAmber : kTeal);
+  text(15, 5, 1, waitingForPc ? kAmber : kFg, waitingForPc ? "CZEKAM NA PC" : "ZEGAR");
+  if (lt.valid) {
+    textRight(W - 6, 5, 1, kGreen, "NTP");
+  } else if (sta) {
+    textRight(W - 6, 5, 1, kAmber, "NTP...");
+  } else {
+    textRight(W - 6, 5, 1, kMute, "AP");
+  }
+
+  // Duży zegar + data (y = 22..66)
+  if (lt.valid) {
+    const String hhmm = String(lt.timeStr).substring(0, 5);
+    const String ss = String(lt.timeStr).substring(5);
+    text(40, 22, 4, kFg, hhmm);
+    text(164, 34, 2, kTeal, ss);
+    const int dw = static_cast<int>(strlen(lt.dateStr)) * 6;
+    text((W - dw) / 2, 58, 1, kMute, lt.dateStr);
+  } else {
+    text(60, 22, 4, kMute, "--:--");
+    const char* hint = sta ? "Synchronizacja NTP..." : "Polacz WiFi dla zegara NTP";
+    const int hw = static_cast<int>(strlen(hint)) * 6;
+    text((W - hw) / 2, 58, 1, kAmber, hint);
+  }
+
+  // Karta temperatury z DS18B20 – wyśrodkowana (y = 71..113)
+  g.fillRoundRect(6, 71, W - 12, 42, 5, kCard);
+  g.drawRoundRect(6, 71, W - 12, 42, 5, kBorder);
+
+  if (tr.valid) {
+    char tbuf[16];
+    snprintf(tbuf, sizeof(tbuf), "%.1f", tr.tempC);
+    const uint16_t col = roomTempColor(tr.tempC);
+    const int tw = static_cast<int>(strlen(tbuf)) * 18;
+    const int totalW = tw + 21;  // wartość + ° + C
+    const int sx = (W - totalW) / 2;
+    text(sx, 80, 3, col, tbuf);
+    g.drawCircle(sx + tw + 4, 85, 2, col);
+    text(sx + tw + 9, 84, 2, col, "C");
+  } else {
+    const char* noVal = "--.- C";
+    text((W - static_cast<int>(strlen(noVal)) * 12) / 2, 78, 2, kMute, noVal);
+    const char* msg = tr.lineStuckLow ? "linia zwarta!"
+                                      : (tr.present ? "blad CRC (pull-up)" : "brak czujnika");
+    const uint16_t col = tr.lineStuckLow ? kRed : (tr.present ? kAmber : kMute);
+    text((W - static_cast<int>(strlen(msg)) * 6) / 2, 99, 1, col, msg);
+  }
+
+  // Dolny pasek: IP + podpowiedź przycisku
+  const String ip = sta ? wifimgr::staIp() : wifimgr::apIp();
+  text(6, 121, 1, kCyan, ip);
+  textRight(W - 6, 121, 1, kMute, waitingForPc ? "BOOT 1s: Zegar" : "BOOT 1s: KB-Emu");
+}
+
+void drawMonitorOffline(const pcmon::Telemetry&, uint8_t) {
+  drawClockScreen(true);
 }
 
 void drawMonitor() {
@@ -573,14 +661,48 @@ void drawMonitor() {
   push();
 }
 
-// --- Widok KB-Emu (oryginalny) ----------------------------------------------
+// --- Widok KB-Emu (ujednolicony z pozostałymi trybami) ----------------------
 
 void drawKbEmu(const typer::Status& st) {
   const bool usb = usbhid::ready();
+  const bool sta = wifimgr::staConnected();
+  const ntpclock::LocalTime lt = ntpclock::now();
+  const tempsensor::Reading tr = tempsensor::reading();
   Adafruit_GFX& g = gfx();
   g.fillScreen(kBg);
 
-  // Linia 1: duży stan
+  // Pasek nagłówka (y = 0..17) – taki sam jak w Monitor PC i Zegarze
+  g.fillRect(0, 0, W, 17, kCard);
+  g.drawFastHLine(0, 17, W, kBorder);
+  g.fillCircle(7, 8, 3, usb ? kGreen : kRed);
+  text(15, 5, 1, kFg, "KB-EMU");
+  if (usbhid::capsLock()) {
+    g.fillRoundRect(57, 3, 30, 11, 2, rgb(65, 45, 10));
+    text(60, 5, 1, kAmber, "CAPS");
+  }
+
+  int rightCursor = W - 6;
+  String hhmm;
+  if (lt.valid) {
+    hhmm = String(lt.timeStr).substring(0, 5);
+  } else {
+    const pcmon::Telemetry t = pcmon::snapshot();
+    if (t.timeStr[0]) hhmm = String(t.timeStr).substring(0, 5);
+  }
+  if (hhmm.length() >= 5) {
+    textRight(rightCursor, 5, 1, kMute, hhmm);
+    rightCursor -= static_cast<int>(hhmm.length()) * 6 + 6;
+  }
+  if (tr.valid && rightCursor >= 110) {
+    char tbuf[12];
+    snprintf(tbuf, sizeof(tbuf), "%.1fC", tr.tempC);
+    textRight(rightCursor, 5, 1, roomTempColor(tr.tempC), tbuf);
+  }
+
+  // Karta główna: stan + pasek postępu (y = 22..68)
+  g.fillRoundRect(6, 22, W - 12, 46, 5, kCard);
+  g.drawRoundRect(6, 22, W - 12, 46, 5, kBorder);
+
   char big[24];
   uint16_t bigColor = kGreen;
   switch (st.state) {
@@ -601,40 +723,44 @@ void drawKbEmu(const typer::Status& st) {
       bigColor = kAmber;
       break;
   }
-  text(4, 4, 3, bigColor, big);
+  text(14, 28, 3, bigColor, big);
+  const int16_t pct = (st.state != typer::State::Idle && st.total)
+                          ? static_cast<int16_t>(typer::progressPercent(st))
+                          : 0;
+  drawBar(14, 56, W - 28, 6, pct, bigColor);
 
-  // Pasek postępu
-  g.fillRect(4, 34, W - 8, 8, kBarBg);
-  if (st.state != typer::State::Idle && st.total) {
-    g.fillRect(4, 34, (W - 8) * typer::progressPercent(st) / 100, 8, bigColor);
-  }
+  // Karta szczegółów: plik BOOT / źródło + sieć (y = 73..113)
+  g.fillRoundRect(6, 73, W - 12, 40, 5, kCard);
+  g.drawRoundRect(6, 73, W - 12, 40, 5, kBorder);
 
-  // Linie 2–3: źródło i liczby albo podpowiedź
   if (st.state == typer::State::Idle) {
     const appsettings::ButtonFile bf = appsettings::buttonFile();
-    text(4, 50, 2, kFg, fit("BOOT: " + (bf.name.isEmpty() ? String("test") : bf.name), kCharsSize2));
-    String info = storage::available(storage::Vol::Usb) ? "USB-dysk" : "";
-    if (storage::available(storage::Vol::Sd)) info += info.isEmpty() ? "SD" : " SD";
-    if (usbhid::capsLock()) info += " CAPS";
-    text(4, 70, 2, kMute, info);
+    text(14, 80, 1, kMute, "BOOT:");
+    text(48, 80, 1, kFg, fit(bf.name.isEmpty() ? String("tekst testowy") : bf.name, 29));
+    String info;
+    if (storage::available(storage::Vol::Usb)) info += "USB-dysk";
+    if (storage::available(storage::Vol::Sd)) info += info.isEmpty() ? "SD" : " + SD";
+    if (info.isEmpty()) info = "LittleFS";
+    text(14, 96, 1, kTeal, info);
+    const String ssid = sta ? wifimgr::staSsid() : wifimgr::apSsid();
+    textRight(W - 14, 96, 1, kMute, fit(ssid, 18));
   } else {
-    text(4, 50, 2, kFg, fit(st.source, kCharsSize2));
+    text(14, 80, 1, kFg, fit(st.source, 35));
     String nums = fmtBytes(st.position) + "/" + fmtBytes(st.total);
     if (st.timeLeftMs) nums += " " + fmtTime(st.timeLeftMs);
     else if (st.passes != 1) nums += " #" + String(st.pass) + "/" + (st.passes ? String(st.passes) : String("oo"));
     if (st.skipped) nums += " !" + String(st.skipped);
-    if (st.state == typer::State::Countdown) nums = "kliknij w okno!";
-    text(4, 70, 2, kMute, nums);
+    if (st.state == typer::State::Countdown) {
+      text(14, 96, 1, kAmber, "Kliknij w okno docelowe!");
+    } else {
+      text(14, 96, 1, kMute, fit(nums, 35));
+    }
   }
 
-  // Linie 4–5: WiFi
-  if (wifimgr::staConnected()) {
-    text(4, 96, 2, kCyan, fit(wifimgr::staSsid(), kCharsSize2));
-    text(4, 116, 2, kCyan, wifimgr::staIp());
-  } else {
-    text(4, 96, 2, kCyan, fit(wifimgr::apSsid(), kCharsSize2));
-    text(4, 116, 2, kCyan, wifimgr::apIp());
-  }
+  // Dolny pasek: IP + podpowiedź przycisku
+  const String ip = sta ? wifimgr::staIp() : wifimgr::apIp();
+  text(6, 121, 1, kCyan, ip);
+  textRight(W - 6, 121, 1, kMute, st.state == typer::State::Idle ? "BOOT 1s: Monitor" : "BOOT 1s: Stop");
 
   push();
 }
@@ -645,6 +771,11 @@ void draw() {
     const pcmon::MailAlertView alert = pcmon::activeMailAlert();
     if (alert.active) {
       drawFullMailAlert(alert);
+      return;
+    }
+    if (pcmon::shouldShowClock()) {
+      drawClockScreen(false);
+      push();
       return;
     }
     if (pcmon::shouldShowMonitor()) {
@@ -694,7 +825,7 @@ void loop() {
   const bool dirty = g_dirty.exchange(false);
   const bool active = typer::status().state != typer::State::Idle;
   const bool alertActive = !active && pcmon::activeMailAlert().active;
-  const bool mon = !active && pcmon::shouldShowMonitor();
+  const bool mon = !active && (pcmon::shouldShowMonitor() || pcmon::shouldShowClock());
   const uint32_t interval = (active || alertActive) ? 200 : (mon ? 500 : 1000);
   if (!dirty && millis() - g_lastDraw < interval) return;
   g_lastDraw = millis();

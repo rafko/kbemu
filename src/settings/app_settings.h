@@ -17,6 +17,16 @@ struct WifiConfig {
   std::vector<StaNetwork> networks;  // znane sieci (max kMaxNetworks)
 };
 
+// Tożsamość urządzenia: deskryptory USB (VID/PID, producent, produkt) i nazwa hosta (mDNS/DHCP).
+// Zmiana wymaga restartu; deskryptory USB działają tylko w env:prod.
+struct DeviceIdentity {
+  uint16_t vid;
+  uint16_t pid;
+  String manufacturer;
+  String product;
+  String hostname;
+};
+
 namespace appsettings {
 
 void begin();  // wczytuje NVS i ustawia typer::setSettings()
@@ -56,5 +66,9 @@ void saveMonitorPage(uint8_t page);
 // Powiadomienia o nieprzeczytanej poczcie na pozostałych ekranach (false = tryb gry / DND).
 bool mailAlertEnabled();
 void saveMailAlertEnabled(bool enabled);
+
+DeviceIdentity deviceIdentity();
+// Zwraca pusty String, jeśli OK, albo opis błędu walidacji.
+String saveDeviceIdentity(const DeviceIdentity& id);
 
 }  // namespace appsettings

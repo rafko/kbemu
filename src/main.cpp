@@ -11,11 +11,14 @@
 #include <memory>
 
 #include "config.h"
+#include "hid/live_hid.h"
 #include "hid/typer.h"
 #include "hid/usb_hid.h"
 #include "monitor/pc_monitor.h"
+#include "net/ntp_clock.h"
 #include "net/web_server.h"
 #include "net/wifi_mgr.h"
+#include "sensor/temp_sensor.h"
 #include "settings/app_settings.h"
 #include "storage/storage.h"
 #include "ui/button.h"
@@ -73,6 +76,10 @@ void handleButton() {
         appsettings::saveMonitorPage(pcmon::page());
         display::forceRedraw();
         LOG("monitor: karta %u (%s)", pcmon::page(), pcmon::pageName(pcmon::page()));
+      } else if (pcmon::shouldShowClock()) {
+        tempsensor::requestNow();
+        display::forceRedraw();
+        LOG("zegar: odświeżenie temperatury");
       } else {
         startButtonFile();
       }
@@ -82,7 +89,7 @@ void handleButton() {
         typer::stop();
         LOG("stop (przycisk)");
       } else if (pcmon::shouldShowMonitor()) {
-        if (pcmon::page() == 4) {
+        if (pcmon::online() && pcmon::page() == 4) {
           // Na ekranie Poczta długie przytrzymanie BOOT przełącza tryb DND (cisza / tryb gry).
           const bool nextAlert = !pcmon::mailAlertEnabled();
           pcmon::setMailAlertEnabled(nextAlert);
@@ -90,11 +97,16 @@ void handleButton() {
           display::forceRedraw();
           LOG("poczta: DND %s", nextAlert ? "WYŁ" : "WŁ");
         } else {
-          pcmon::setMode(pcmon::DisplayMode::KbEmu);
-          appsettings::saveDisplayMode(static_cast<uint8_t>(pcmon::DisplayMode::KbEmu));
+          pcmon::setMode(pcmon::DisplayMode::Clock);
+          appsettings::saveDisplayMode(static_cast<uint8_t>(pcmon::DisplayMode::Clock));
           display::forceRedraw();
-          LOG("ekran: KB-Emu");
+          LOG("ekran: Zegar");
         }
+      } else if (pcmon::shouldShowClock()) {
+        pcmon::setMode(pcmon::DisplayMode::KbEmu);
+        appsettings::saveDisplayMode(static_cast<uint8_t>(pcmon::DisplayMode::KbEmu));
+        display::forceRedraw();
+        LOG("ekran: KB-Emu");
       } else {
         pcmon::setMode(pcmon::DisplayMode::Monitor);
         appsettings::saveDisplayMode(static_cast<uint8_t>(pcmon::DisplayMode::Monitor));
@@ -212,14 +224,18 @@ void setup() {
   pcmon::setMode(static_cast<pcmon::DisplayMode>(appsettings::displayMode()));
   pcmon::setPage(appsettings::monitorPage());
   pcmon::setMailAlertEnabled(appsettings::mailAlertEnabled());
+  const DeviceIdentity devId = appsettings::deviceIdentity();
   display::begin(appsettings::lcdFlipped());  // od razu ekran startowy
-  storage::begin(appsettings::usbDiskEnabled());  // pendrive MSC musi być przed USB.begin()
+  storage::begin(appsettings::usbDiskEnabled(), devId.manufacturer, devId.product);  // pendrive MSC musi być przed USB.begin()
   pcmon::beginUsb();  // w env:prod rejestruje USB CDC przed USB.begin()
-  usbhid::begin();
+  usbhid::begin(devId);
+  livehid::begin();
   typer::begin();
   Serial.begin(115200);  // dev: CDC po USB, prod: UART0
   LOG("boot – BOOT krótko: test/pauza/karta, długo: stop/tryb ekranu");
-  wifimgr::begin(appsettings::wifi());
+  wifimgr::begin(appsettings::wifi(), devId.hostname);
+  ntpclock::begin();
+  tempsensor::begin(pins::DS18B20_DATA);
   web::begin();
 }
 
@@ -227,6 +243,8 @@ void loop() {
   handleButton();
   pcmon::loop();
   wifimgr::loop();
+  ntpclock::loop();
+  tempsensor::loop();
   web::loop();
   display::loop();
 #if KBEMU_DEBUG

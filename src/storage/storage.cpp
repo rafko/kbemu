@@ -60,8 +60,8 @@ bool mountSd() {
 
 }  // namespace
 
-void begin(bool exposeUsb) {
-  usbdisk::begin(exposeUsb);  // przed SD – oba biorą napęd FatFS
+void begin(bool exposeUsb, const String& usbVendor, const String& usbProduct) {
+  usbdisk::begin(exposeUsb, usbVendor, usbProduct);  // przed SD – oba biorą napęd FatFS
   g_flashOk = LittleFS.begin(true);  // pierwszy start: formatuje pustą partycję
   LOG("LittleFS: %s", g_flashOk ? "ok" : "BŁĄD");
 
@@ -186,9 +186,14 @@ std::unique_ptr<TextSource> openSource(Vol v, const String& name) {
   if (v == Vol::Usb) return usbdisk::open(name);
   const String n = sanitizeName(name);
   if (!available(v) || n.isEmpty()) return nullptr;
-  File f = fs(v).open("/" + n, "r");
+  return openPath(v, "/" + n, n);
+}
+
+std::unique_ptr<TextSource> openPath(Vol v, const String& path, const String& displayName) {
+  if (v == Vol::Usb || !available(v) || path.isEmpty()) return nullptr;
+  File f = fs(v).open(path, "r");
   if (!f || f.isDirectory()) return nullptr;
-  return std::make_unique<FileSource>(std::move(f), n);
+  return std::make_unique<FileSource>(std::move(f), displayName);
 }
 
 }  // namespace storage

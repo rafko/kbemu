@@ -16,7 +16,7 @@ namespace usbdisk {
 namespace {
 
 constexpr const char* kPartition = "ffat";
-constexpr const char* kLabel = "KBEMU";
+constexpr const char* kLabel = "KEYCHRON";
 
 wl_handle_t g_wl = WL_INVALID_HANDLE;
 size_t g_sector = 4096;
@@ -32,6 +32,8 @@ std::atomic<bool> g_hostWrote{false};
 std::atomic<int> g_openFiles{0};
 
 USBMSC g_msc;
+String g_mscVendor;
+String g_mscProduct;
 uint8_t* g_rmw = nullptr;  // bufor sektora dla zapisów częściowych
 
 // --- sterownik dysku dla FatFS (urządzenie) -----------------------------------
@@ -169,7 +171,7 @@ class FatSource : public TextSource {
 
 }  // namespace
 
-bool begin(bool exposeMsc) {
+bool begin(bool exposeMsc, const String& vendor, const String& product) {
   const esp_partition_t* part =
       esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, kPartition);
   if (!part) {
@@ -210,8 +212,13 @@ bool begin(bool exposeMsc) {
       static_cast<unsigned long>(static_cast<uint64_t>(g_sectors) * g_sector / 1024));
 
   if (exposeMsc && g_mounted) {
-    g_msc.vendorID("KB-Emu");
-    g_msc.productID("Pendrive");
+    // SCSI Inquiry: vendorID max 8 znaków, productID max 16 znaków.
+    g_mscVendor = vendor.isEmpty() ? String(cfg::USB_MANUFACTURER) : vendor;
+    if (g_mscVendor.length() > 8) g_mscVendor.remove(8);
+    g_mscProduct = product.isEmpty() ? String(cfg::USB_PRODUCT) : product;
+    if (g_mscProduct.length() > 16) g_mscProduct.remove(16);
+    g_msc.vendorID(g_mscVendor.c_str());
+    g_msc.productID(g_mscProduct.c_str());
     g_msc.productRevision("1.0");
     g_msc.onRead(mscRead);
     g_msc.onWrite(mscWrite);

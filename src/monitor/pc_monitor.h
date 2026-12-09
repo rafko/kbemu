@@ -17,7 +17,8 @@ constexpr uint32_t kStaleMs = 10000;  // brak danych przez 10 s -> offline
 enum class DisplayMode : uint8_t {
   Auto = 0,     // pokazuje Monitor gdy są świeże dane i KB-Emu jest Idle
   KbEmu = 1,    // zawsze ekran KB-Emu
-  Monitor = 2,  // zawsze Monitor (poza aktywnym pisaniem)
+  Monitor = 2,  // zawsze Monitor (poza aktywnym pisaniem); bez PC -> Zegar + Temp
+  Clock = 3,    // zawsze Zegar + Temp z DS18B20 (niezależnie od PC)
 };
 
 struct MailItem {
@@ -109,6 +110,8 @@ void nextPage();
 
 // Czy w tej chwili ekran powinien pokazywać dashboard PC (przy założeniu KB-Emu Idle).
 bool shouldShowMonitor();
+// Czy w tej chwili ekran powinien pokazywać tryb Zegar + DS18B20 (przy założeniu KB-Emu Idle).
+bool shouldShowClock();
 
 // Powiadomienia o nieprzeczytanych mailach na pozostałych ekranach (false = tryb gry / DND).
 bool mailAlertEnabled();

@@ -12,6 +12,8 @@ namespace {
 
 USBHIDKeyboard g_keyboard;
 USBHIDMouse g_mouse;
+String g_manufacturer;
+String g_product;
 
 volatile bool g_mounted   = false;
 volatile bool g_suspended = false;
@@ -36,17 +38,20 @@ void onKeyboardEvent(void*, esp_event_base_t base, int32_t id, void* data) {
 
 }  // namespace
 
-void begin() {
+void begin(const DeviceIdentity& id) {
   // Klasy HID muszą się zarejestrować PRZED USB.begin().
   g_keyboard.begin();
   g_mouse.begin();
   g_keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardEvent);
 
+  g_manufacturer = id.manufacturer;
+  g_product = id.product;
+
   USB.onEvent(onUsbEvent);
-  USB.VID(cfg::USB_ID.vid);
-  USB.PID(cfg::USB_ID.pid);
-  USB.manufacturerName(cfg::USB_MANUFACTURER);
-  USB.productName(cfg::USB_PRODUCT);
+  USB.VID(id.vid);
+  USB.PID(id.pid);
+  USB.manufacturerName(g_manufacturer.c_str());
+  USB.productName(g_product.c_str());
   USB.begin();
 }
 

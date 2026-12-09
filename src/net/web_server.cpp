@@ -8,11 +8,14 @@
 #include <string>
 
 #include "config.h"
+#include "hid/live_hid.h"
 #include "hid/typer.h"
 #include "hid/usb_hid.h"
 #include "monitor/pc_monitor.h"
+#include "net/ntp_clock.h"
 #include "net/web_ui.h"
 #include "net/wifi_mgr.h"
+#include "sensor/temp_sensor.h"
 #include "secrets.h"
 #include "settings/app_settings.h"
 #include "storage/storage.h"
@@ -25,6 +28,7 @@ constexpr size_t kMaxTextBytes = 32 * 1024;
 
 AsyncWebServer g_server(80);
 AsyncEventSource g_events("/events");
+AsyncWebSocket g_ws("/ws/live");
 AsyncAuthenticationMiddleware g_auth;
 
 uint32_t g_restartAt = 0;  // 0 = brak zaplanowanego restartu
@@ -42,7 +46,9 @@ const char* stateId(typer::State s) {
 void sendJson(AsyncWebServerRequest* r, const JsonDocument& doc, int code = 200) {
   String out;
   serializeJson(doc, out);
-  r->send(code, "application/json", out);
+  AsyncWebServerResponse* resp = r->beginResponse(code, "application/json", out);
+  resp->addHeader("Cache-Control", "no-store");
+  r->send(resp);
 }
 
 void sendError(AsyncWebServerRequest* r, int code, const String& msg) {
@@ -100,7 +106,7 @@ String statusJson() {
   w["staIp"] = wifimgr::staIp();
   w["staState"] = wifimgr::staStateText();
   w["networks"] = wifimgr::networkCount();
-  w["hostname"] = wifimgr::kHostname;
+  w["hostname"] = wifimgr::hostname();
   JsonObject m = d["monitor"].to<JsonObject>();
   m["mode"] = pcmon::modeId(pcmon::mode());
   m["page"] = pcmon::page();
@@ -108,6 +114,10 @@ String statusJson() {
   m["online"] = pcmon::online();
   m["mail"] = pcmon::snapshot().mail;
   m["mailAlert"] = pcmon::mailAlertEnabled();
+  const tempsensor::Reading tr = tempsensor::reading();
+  m["tempOk"] = tr.valid;
+  if (tr.valid) m["temp"] = roundf(tr.tempC * 10.0f) / 10.0f;
+  m["ntpSynced"] = ntpclock::synced();
   String out;
   serializeJson(d, out);
   return out;
@@ -121,6 +131,7 @@ void handleSettingsGet(AsyncWebServerRequest* r) {
   t["charDelayMs"] = s.charDelayMs;
   t["jitterMs"] = s.jitterMs;
   t["holdMs"] = s.holdMs;
+  t["enterDelayMs"] = s.enterDelayMs;
   t["startDelayMs"] = s.startDelayMs;
   t["tildeDeadKey"] = s.tildeDeadKey;
   t["macros"] = s.macros;
@@ -128,6 +139,15 @@ void handleSettingsGet(AsyncWebServerRequest* r) {
   t["repeatCount"] = s.repeatCount;
   t["repeatDurationS"] = s.repeatDurationS;
   t["repeatGapMs"] = s.repeatGapMs;
+  t["humanize"] = s.humanize;
+  t["humanTypoPct"] = s.humanTypoPct;
+  t["humanPausePct"] = s.humanPausePct;
+  t["humanJitterPct"] = s.humanJitterPct;
+  t["humanBurstPct"] = s.humanBurstPct;
+  t["humanRollover"] = s.humanRollover;
+  t["humanMouse"] = s.humanMouse;
+  t["spacesToTab"] = s.spacesToTab;
+  t["resetIndent"] = s.resetIndent;
   d["lcdFlip"] = appsettings::lcdFlipped();
   JsonObject wj = d["wifi"].to<JsonObject>();
   wj["apSsid"] = w.apSsid;
@@ -137,22 +157,82 @@ void handleSettingsGet(AsyncWebServerRequest* r) {
 void handleSettingsPost(AsyncWebServerRequest* r) {
   if (!csrfOk(r)) return;
   typer::Settings s = typer::settings();
-  s.charDelayMs = static_cast<uint16_t>(constrain(paramInt(r, "charDelayMs", s.charDelayMs), 0, 65535));
-  s.jitterMs = static_cast<uint16_t>(constrain(paramInt(r, "jitterMs", s.jitterMs), 0, 65535));
-  s.holdMs = static_cast<uint16_t>(constrain(paramInt(r, "holdMs", s.holdMs), 0, 65535));
-  s.startDelayMs = static_cast<uint32_t>(constrain(paramInt(r, "startDelayMs", s.startDelayMs), 0, 600000));
-  if (r->hasParam("tildeDeadKey", true)) s.tildeDeadKey = param(r, "tildeDeadKey") == "1";
-  if (r->hasParam("macros", true)) s.macros = param(r, "macros") == "1";
-  if (r->hasParam("repeatMode", true)) typer::parseRepeatMode(param(r, "repeatMode").c_str(), s.repeatMode);
-  s.repeatCount = static_cast<uint16_t>(constrain(paramInt(r, "repeatCount", s.repeatCount), 1, 65535));
-  s.repeatDurationS = static_cast<uint32_t>(constrain(paramInt(r, "repeatDurationS", s.repeatDurationS), 1, 604800));
-  s.repeatGapMs = static_cast<uint32_t>(constrain(paramInt(r, "repeatGapMs", s.repeatGapMs), 0, 3600000));
+  bool typerChanged = false;
+  auto takeBool = [&](const char* name, bool& dst) {
+    if (r->hasParam(name, true)) {
+      dst = param(r, name) == "1";
+      typerChanged = true;
+    }
+  };
+  if (r->hasParam("charDelayMs", true)) {
+    s.charDelayMs = static_cast<uint16_t>(constrain(paramInt(r, "charDelayMs", s.charDelayMs), 0, 65535));
+    typerChanged = true;
+  }
+  if (r->hasParam("jitterMs", true)) {
+    s.jitterMs = static_cast<uint16_t>(constrain(paramInt(r, "jitterMs", s.jitterMs), 0, 65535));
+    typerChanged = true;
+  }
+  if (r->hasParam("holdMs", true)) {
+    s.holdMs = static_cast<uint16_t>(constrain(paramInt(r, "holdMs", s.holdMs), 0, 65535));
+    typerChanged = true;
+  }
+  if (r->hasParam("enterDelayMs", true)) {
+    s.enterDelayMs = static_cast<uint16_t>(constrain(paramInt(r, "enterDelayMs", s.enterDelayMs), 0, 5000));
+    typerChanged = true;
+  }
+  if (r->hasParam("startDelayMs", true)) {
+    s.startDelayMs = static_cast<uint32_t>(constrain(paramInt(r, "startDelayMs", s.startDelayMs), 0, 600000));
+    typerChanged = true;
+  }
+  takeBool("tildeDeadKey", s.tildeDeadKey);
+  takeBool("macros", s.macros);
+  if (r->hasParam("repeatMode", true)) {
+    typer::parseRepeatMode(param(r, "repeatMode").c_str(), s.repeatMode);
+    typerChanged = true;
+  }
+  if (r->hasParam("repeatCount", true)) {
+    s.repeatCount = static_cast<uint16_t>(constrain(paramInt(r, "repeatCount", s.repeatCount), 1, 65535));
+    typerChanged = true;
+  }
+  if (r->hasParam("repeatDurationS", true)) {
+    s.repeatDurationS = static_cast<uint32_t>(constrain(paramInt(r, "repeatDurationS", s.repeatDurationS), 1, 604800));
+    typerChanged = true;
+  }
+  if (r->hasParam("repeatGapMs", true)) {
+    s.repeatGapMs = static_cast<uint32_t>(constrain(paramInt(r, "repeatGapMs", s.repeatGapMs), 0, 3600000));
+    typerChanged = true;
+  }
+  takeBool("humanize", s.humanize);
+  if (r->hasParam("humanTypoPct", true)) {
+    s.humanTypoPct = static_cast<uint8_t>(constrain(paramInt(r, "humanTypoPct", s.humanTypoPct), 0, 15));
+    typerChanged = true;
+  }
+  if (r->hasParam("humanPausePct", true)) {
+    s.humanPausePct = static_cast<uint8_t>(constrain(paramInt(r, "humanPausePct", s.humanPausePct), 0, 100));
+    typerChanged = true;
+  }
+  if (r->hasParam("humanJitterPct", true)) {
+    s.humanJitterPct = static_cast<uint8_t>(constrain(paramInt(r, "humanJitterPct", s.humanJitterPct), 0, 80));
+    typerChanged = true;
+  }
+  if (r->hasParam("humanBurstPct", true)) {
+    s.humanBurstPct = static_cast<uint8_t>(constrain(paramInt(r, "humanBurstPct", s.humanBurstPct), 0, 100));
+    typerChanged = true;
+  }
+  takeBool("humanRollover", s.humanRollover);
+  takeBool("humanMouse", s.humanMouse);
+  if (r->hasParam("spacesToTab", true)) {
+    const int v = paramInt(r, "spacesToTab", s.spacesToTab);
+    s.spacesToTab = (v == 2 || v == 4) ? static_cast<uint8_t>(v) : 0;
+    typerChanged = true;
+  }
+  takeBool("resetIndent", s.resetIndent);
   if (r->hasParam("lcdFlip", true)) {
     const bool flip = param(r, "lcdFlip") == "1";
     appsettings::saveLcdFlipped(flip);
     display::setFlipped(flip);
   }
-  appsettings::saveTyper(s);
+  if (typerChanged) appsettings::saveTyper(s);
   handleSettingsGet(r);  // odeślij wartości po przycięciu do zakresów
 }
 
@@ -242,6 +322,60 @@ void handleApPost(AsyncWebServerRequest* r) {
   LOG("AP zapisane – restart");
 }
 
+bool parseHex16(String s, uint16_t& out) {
+  s.trim();
+  if (s.startsWith("0x") || s.startsWith("0X")) s.remove(0, 2);
+  if (s.isEmpty() || s.length() > 4) return false;
+  uint32_t v = 0;
+  for (size_t i = 0; i < s.length(); ++i) {
+    const char c = s[i];
+    uint8_t d = 0;
+    if (c >= '0' && c <= '9') d = static_cast<uint8_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint8_t>(10 + c - 'a');
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint8_t>(10 + c - 'A');
+    else return false;
+    v = (v << 4) | d;
+  }
+  if (v == 0 || v > 0xFFFF) return false;
+  out = static_cast<uint16_t>(v);
+  return true;
+}
+
+void handleIdentityGet(AsyncWebServerRequest* r) {
+  const DeviceIdentity id = appsettings::deviceIdentity();
+  char vidBuf[8], pidBuf[8];
+  snprintf(vidBuf, sizeof(vidBuf), "%04X", id.vid);
+  snprintf(pidBuf, sizeof(pidBuf), "%04X", id.pid);
+  JsonDocument d;
+  d["vid"] = vidBuf;
+  d["pid"] = pidBuf;
+  d["manufacturer"] = id.manufacturer;
+  d["product"] = id.product;
+  d["hostname"] = id.hostname;
+  d["usbActive"] = (ARDUINO_USB_CDC_ON_BOOT == 0);
+  sendJson(r, d);
+}
+
+void handleIdentityPost(AsyncWebServerRequest* r) {
+  if (!csrfOk(r)) return;
+  if (typer::status().state != typer::State::Idle) return sendError(r, 409, "Najpierw zatrzymaj pisanie");
+  DeviceIdentity id = appsettings::deviceIdentity();
+  if (r->hasParam("vid", true)) {
+    if (!parseHex16(param(r, "vid"), id.vid)) return sendError(r, 400, "VID: 4 znaki hex (0001–FFFF)");
+  }
+  if (r->hasParam("pid", true)) {
+    if (!parseHex16(param(r, "pid"), id.pid)) return sendError(r, 400, "PID: 4 znaki hex (0001–FFFF)");
+  }
+  if (r->hasParam("manufacturer", true)) id.manufacturer = param(r, "manufacturer");
+  if (r->hasParam("product", true)) id.product = param(r, "product");
+  if (r->hasParam("hostname", true)) id.hostname = param(r, "hostname");
+  const String err = appsettings::saveDeviceIdentity(id);
+  if (!err.isEmpty()) return sendError(r, 400, err);
+  sendOk(r);
+  g_restartAt = millis() + 1500;
+  LOG("tożsamość zapisana – restart");
+}
+
 void handleCmd(AsyncWebServerRequest* r) {
   if (!csrfOk(r)) return;
   const String c = param(r, "c");
@@ -253,24 +387,108 @@ void handleCmd(AsyncWebServerRequest* r) {
   sendOk(r);
 }
 
-// Treść POST /api/type przychodzi kawałkami; składamy ją w buforze _tempObject
-// (biblioteka zwalnia go przez free() razem z żądaniem).
+// Treść POST /api/type zapisujemy strumieniowo do ukrytego pliku "/.type.part" -> "/.type.tmp"
+// w LittleFS, dzięki czemu wklejenie do 32 KB tekstu nie alokuje dużych bloków RAM
+// (ESP32-S3 bez PSRAM ma mało ciągłego heapu przy WiFi + buforze LCD).
+// Gdy LittleFS niedostępny – awaryjnie pojedynczy bufor RAM bez kopiowania (OwnedBufferSource).
+struct TypeCtx {
+  bool useFile;
+  bool ok;
+  size_t written;
+  char err[64];
+};
+
+constexpr const char* kTypePartPath = "/.type.part";
+constexpr const char* kTypeTmpPath = "/.type.tmp";
+
 void handleTypeBody(AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
   if (total == 0 || total > kMaxTextBytes) return;
-  if (index == 0) r->_tempObject = malloc(total);
+
+  if (index == 0 && !r->_tempObject) {
+    if (!r->hasHeader("X-KBEmu") || !r->authenticate(SECRET_WEB_USER, SECRET_WEB_PASSWORD)) return;
+    if (storage::writable(storage::Vol::Flash)) {
+      auto* ctx = static_cast<TypeCtx*>(calloc(1, sizeof(TypeCtx)));
+      if (!ctx) return;
+      ctx->useFile = true;
+      r->_tempObject = ctx;
+      if (typer::status().state != typer::State::Idle) {
+        strlcpy(ctx->err, "Już piszę – zatrzymaj albo poczekaj", sizeof(ctx->err));
+        return;
+      }
+      r->_tempFile = storage::fs(storage::Vol::Flash).open(kTypePartPath, "w");
+      if (!r->_tempFile) {
+        strlcpy(ctx->err, "Nie można utworzyć pliku tymczasowego", sizeof(ctx->err));
+        return;
+      }
+    } else {
+      r->_tempObject = malloc(total);
+    }
+  }
+
   if (!r->_tempObject || index + len > total) return;
-  memcpy(static_cast<uint8_t*>(r->_tempObject) + index, data, len);
+
+  if (storage::writable(storage::Vol::Flash)) {
+    auto* ctx = static_cast<TypeCtx*>(r->_tempObject);
+    if (!ctx->useFile || ctx->err[0] || !r->_tempFile) return;
+    if (len && r->_tempFile.write(data, len) != len) {
+      r->_tempFile.close();
+      storage::fs(storage::Vol::Flash).remove(kTypePartPath);
+      strlcpy(ctx->err, "Błąd zapisu bufora tekstu (brak miejsca?)", sizeof(ctx->err));
+      return;
+    }
+    ctx->written += len;
+    if (index + len >= total) {
+      r->_tempFile.close();
+      if (typer::status().state != typer::State::Idle) {
+        storage::fs(storage::Vol::Flash).remove(kTypePartPath);
+        strlcpy(ctx->err, "Już piszę – zatrzymaj albo poczekaj", sizeof(ctx->err));
+        return;
+      }
+      fs::FS& f = storage::fs(storage::Vol::Flash);
+      f.remove(kTypeTmpPath);
+      if (!f.rename(kTypePartPath, kTypeTmpPath)) {
+        f.remove(kTypePartPath);
+        strlcpy(ctx->err, "Nie można zapisać bufora tekstu", sizeof(ctx->err));
+        return;
+      }
+      ctx->ok = true;
+    }
+  } else {
+    memcpy(static_cast<uint8_t*>(r->_tempObject) + index, data, len);
+  }
 }
 
 void handleType(AsyncWebServerRequest* r) {
   if (!csrfOk(r)) return;
   const size_t len = r->contentLength();
+  LOG("type: %u B, heap=%lu/%lu", static_cast<unsigned>(len),
+      static_cast<unsigned long>(ESP.getFreeHeap()),
+      static_cast<unsigned long>(ESP.getMaxAllocHeap()));
   if (len > kMaxTextBytes) return sendError(r, 413, "Tekst za długi (max 32 KB) – użyj pliku");
-  if (len == 0 || !r->_tempObject) return sendError(r, 400, "Pusty tekst");
+  if (len == 0) return sendError(r, 400, "Pusty tekst");
   if (!usbhid::ready()) return sendError(r, 409, "Komputer nie widzi klawiatury (USB)");
+  if (typer::status().state != typer::State::Idle) return sendError(r, 409, "Już piszę – zatrzymaj albo poczekaj");
+  if (!r->_tempObject) {
+    // ESPAsyncWebServer parsuje text/plain zawierający '=' jako formularz i pomija handleBody,
+    // albo zabrakło pamięci RAM na bufor awaryjny.
+    return sendError(r, 400, "Nie odebrano treści (użyj Content-Type: application/octet-stream)");
+  }
 
-  std::string text(static_cast<const char*>(r->_tempObject), len);
-  if (!typer::start(std::make_unique<MemorySource>(std::move(text), "WWW"))) {
+  std::unique_ptr<TextSource> src;
+  if (storage::writable(storage::Vol::Flash)) {
+    const auto* ctx = static_cast<const TypeCtx*>(r->_tempObject);
+    if (!ctx->ok) {
+      return sendError(r, 500, ctx->err[0] ? ctx->err : "Nie odebrano pełnej treści");
+    }
+    src = storage::openPath(storage::Vol::Flash, kTypeTmpPath, "WWW");
+    if (!src) return sendError(r, 500, "Nie można otworzyć bufora tekstu");
+  } else {
+    auto* buf = static_cast<uint8_t*>(r->_tempObject);
+    r->_tempObject = nullptr;  // własność przechodzi na OwnedBufferSource
+    src = std::make_unique<OwnedBufferSource>(buf, len, "WWW");
+  }
+
+  if (!typer::start(std::move(src))) {
     return sendError(r, 409, "Już piszę – zatrzymaj albo poczekaj");
   }
   sendOk(r);
@@ -463,12 +681,16 @@ void handleMonitorGet(AsyncWebServerRequest* r) {
   d["msg"] = t.msg;
   d["mail"] = t.mail;
   d["mailAlert"] = pcmon::mailAlertEnabled();
+  const tempsensor::Reading tr = tempsensor::reading();
+  d["tempOk"] = tr.valid;
+  if (tr.valid) d["temp"] = roundf(tr.tempC * 10.0f) / 10.0f;
+  d["ntpSynced"] = ntpclock::synced();
   sendJson(r, d);
 }
 
 void handleMonitorBody(AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
   if (total == 0 || total > kMaxMonitorBytes) return;
-  if (index == 0) r->_tempObject = malloc(total);
+  if (index == 0 && !r->_tempObject) r->_tempObject = malloc(total);
   if (!r->_tempObject || index + len > total) return;
   memcpy(static_cast<uint8_t*>(r->_tempObject) + index, data, len);
 }
@@ -490,7 +712,7 @@ void handleMonitorMode(AsyncWebServerRequest* r) {
   if (r->hasParam("mode", true)) {
     pcmon::DisplayMode m;
     if (!pcmon::parseMode(param(r, "mode").c_str(), m)) {
-      return sendError(r, 400, "nieznany tryb (auto/kbemu/monitor)");
+      return sendError(r, 400, "nieznany tryb (auto/kbemu/monitor/clock)");
     }
     pcmon::setMode(m);
     appsettings::saveDisplayMode(static_cast<uint8_t>(m));
@@ -515,46 +737,158 @@ void handleMonitorMode(AsyncWebServerRequest* r) {
   sendJson(r, d);
 }
 
+// --- Live HID (WebSocket /ws/live) ------------------------------------------
+
+// Ochrona przed CSWSH (Cross-Site WebSocket Hijacking): przeglądarka wysyła Origin,
+// który musi odpowiadać bieżącemu Hostowi urządzenia.
+bool wsOriginOk(AsyncWebServerRequest* r) {
+  if (!r->hasHeader("Origin") || !r->hasHeader("Host")) return false;
+  const String& origin = r->header("Origin");
+  const String& host = r->header("Host");
+  return origin.equalsIgnoreCase("http://" + host) || origin.equalsIgnoreCase("https://" + host);
+}
+
+void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* client, AwsEventType type, void* arg, uint8_t* data, size_t len) {
+  if (type == WS_EVT_CONNECT) {
+    LOG("live ws +%lu", static_cast<unsigned long>(client->id()));
+    return;
+  }
+  if (type == WS_EVT_DISCONNECT || type == WS_EVT_ERROR) {
+    livehid::releaseAll();
+    LOG("live ws -%lu", static_cast<unsigned long>(client->id()));
+    return;
+  }
+  if (type != WS_EVT_DATA || !arg || !data || len == 0 || len > 256) return;
+  const auto* info = static_cast<const AwsFrameInfo*>(arg);
+  if (!info->final || info->index != 0 || info->len != len || info->opcode != WS_TEXT) return;
+
+  JsonDocument d;
+  if (deserializeJson(d, data, len) != DeserializationError::Ok) return;
+  const char* t = d["t"] | "";
+
+  if (strcmp(t, "kr") == 0) {
+    const uint8_t mod = static_cast<uint8_t>((d["m"] | 0) & 0xFF);
+    uint8_t keys[6] = {};
+    uint8_t cnt = 0;
+    JsonArrayConst arr = d["k"].as<JsonArrayConst>();
+    if (!arr.isNull()) {
+      for (JsonVariantConst v : arr) {
+        if (cnt >= 6) break;
+        const int code = v | 0;
+        if (code > 0 && code <= 0xFF) keys[cnt++] = static_cast<uint8_t>(code);
+      }
+    }
+    livehid::keyReport(mod, keys, cnt);
+  } else if (strcmp(t, "kt") == 0) {
+    const uint8_t mod = static_cast<uint8_t>((d["m"] | 0) & 0xFF);
+    const uint8_t key = static_cast<uint8_t>((d["k"] | 0) & 0xFF);
+    livehid::keyTap(mod, key);
+  } else if (strcmp(t, "txt") == 0) {
+    const char* s = d["s"] | "";
+    const uint8_t mod = static_cast<uint8_t>((d["m"] | 0) & 0xFF);
+    if (s[0]) livehid::typeText(s, strlen(s), mod);
+  } else if (strcmp(t, "mm") == 0) {
+    const int16_t x = static_cast<int16_t>(constrain(d["x"] | 0, -500, 500));
+    const int16_t y = static_cast<int16_t>(constrain(d["y"] | 0, -500, 500));
+    livehid::mouseMove(x, y);
+  } else if (strcmp(t, "mb") == 0) {
+    const uint8_t b = static_cast<uint8_t>((d["b"] | 0) & 0x07);
+    const bool down = (d["d"] | 0) != 0;
+    livehid::mouseButton(b, down);
+  } else if (strcmp(t, "mc") == 0) {
+    const uint8_t b = static_cast<uint8_t>((d["b"] | 1) & 0x07);
+    const uint8_t n = static_cast<uint8_t>((d["n"] | 1) >= 2 ? 2 : 1);
+    livehid::mouseClick(b, n);
+  } else if (strcmp(t, "ms") == 0) {
+    const int16_t v = static_cast<int16_t>(constrain(d["v"] | 0, -127, 127));
+    const int16_t h = static_cast<int16_t>(constrain(d["h"] | 0, -127, 127));
+    livehid::mouseScroll(v, h);
+  } else if (strcmp(t, "rel") == 0) {
+    livehid::releaseAll();
+  } else if (strcmp(t, "ping") == 0) {
+    client->text("{\"t\":\"pong\"}");
+  }
+}
+
+void sendHtml(AsyncWebServerRequest* r) {
+  AsyncWebServerResponse* resp = r->beginResponse(
+      200, "text/html; charset=utf-8", reinterpret_cast<const uint8_t*>(kIndexHtml), sizeof(kIndexHtml) - 1);
+  resp->addHeader("Content-Security-Policy",
+                  "default-src 'self'; script-src 'self'; style-src 'self'; "
+                  "connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'");
+  resp->addHeader("Cache-Control", "no-cache");
+  r->send(resp);
+}
+
+void sendAsset(AsyncWebServerRequest* r, const char* mime, const char* data, size_t len) {
+  AsyncWebServerResponse* resp =
+      r->beginResponse(200, mime, reinterpret_cast<const uint8_t*>(data), len);
+  resp->addHeader("Cache-Control", "no-cache");
+  r->send(resp);
+}
+
 }  // namespace
 
 void begin() {
+  // TODO(security): ESP32-S3 bez PSRAM serwuje panel wyłącznie w lokalnej sieci/AP po HTTP
+  // z uwierzytelnianiem Basic Auth (brak TLS/OAuth/MFA na mikrokontrolerze).
+  DefaultHeaders::Instance().addHeader("X-Content-Type-Options", "nosniff");
+  DefaultHeaders::Instance().addHeader("X-Frame-Options", "DENY");
+  DefaultHeaders::Instance().addHeader("Referrer-Policy", "no-referrer");
+  DefaultHeaders::Instance().addHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+
   g_auth.setUsername(SECRET_WEB_USER);
   g_auth.setPassword(SECRET_WEB_PASSWORD);
   g_auth.setRealm("KB-Emu");
   g_auth.setAuthType(AUTH_BASIC);
   g_server.addMiddleware(&g_auth);
 
-  g_server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
-    r->send(200, "text/html; charset=utf-8", reinterpret_cast<const uint8_t*>(kIndexHtml),
-            sizeof(kIndexHtml) - 1);
+  // AsyncURIMatcher::exact zapobiega domyślnemu dopasowaniu prefiksowemu w ESPAsyncWebServer
+  // (gdzie np. /api/monitor przechwytywało /api/monitor/mode, a /api/files przechwytywało /api/files/raw).
+  g_server.on(AsyncURIMatcher::exact("/"), HTTP_GET, sendHtml);
+  g_server.on(AsyncURIMatcher::exact("/config"), HTTP_GET, sendHtml);
+  g_server.on(AsyncURIMatcher::exact("/app.css"), HTTP_GET, [](AsyncWebServerRequest* r) {
+    sendAsset(r, "text/css; charset=utf-8", kAppCss, sizeof(kAppCss) - 1);
   });
-  g_server.on("/api/status", HTTP_GET,
-              [](AsyncWebServerRequest* r) { r->send(200, "application/json", statusJson()); });
-  g_server.on("/api/files", HTTP_GET, handleFilesGet);
-  g_server.on("/api/files/type", HTTP_POST, handleFileType);
-  g_server.on("/api/files/delete", HTTP_POST, handleFileDelete);
-  g_server.on("/api/files/button", HTTP_POST, handleFileButton);
-  g_server.on("/api/files/raw", HTTP_GET, handleFileRaw);
-  g_server.on("/api/usbdisk", HTTP_POST, handleUsbDisk);
-  g_server.on("/api/upload", HTTP_POST, handleUploadDone, handleUploadData);
-  g_server.on("/api/trace", HTTP_GET, [](AsyncWebServerRequest* r) {
+  g_server.on(AsyncURIMatcher::exact("/app.js"), HTTP_GET, [](AsyncWebServerRequest* r) {
+    sendAsset(r, "application/javascript; charset=utf-8", kAppJs, sizeof(kAppJs) - 1);
+  });
+  g_server.on(AsyncURIMatcher::exact("/api/status"), HTTP_GET, [](AsyncWebServerRequest* r) {
+    AsyncWebServerResponse* resp = r->beginResponse(200, "application/json", statusJson());
+    resp->addHeader("Cache-Control", "no-store");
+    r->send(resp);
+  });
+  g_server.on(AsyncURIMatcher::exact("/api/files"), HTTP_GET, handleFilesGet);
+  g_server.on(AsyncURIMatcher::exact("/api/files/type"), HTTP_POST, handleFileType);
+  g_server.on(AsyncURIMatcher::exact("/api/files/delete"), HTTP_POST, handleFileDelete);
+  g_server.on(AsyncURIMatcher::exact("/api/files/button"), HTTP_POST, handleFileButton);
+  g_server.on(AsyncURIMatcher::exact("/api/files/raw"), HTTP_GET, handleFileRaw);
+  g_server.on(AsyncURIMatcher::exact("/api/usbdisk"), HTTP_POST, handleUsbDisk);
+  g_server.on(AsyncURIMatcher::exact("/api/upload"), HTTP_POST, handleUploadDone, handleUploadData);
+  g_server.on(AsyncURIMatcher::exact("/api/trace"), HTTP_GET, [](AsyncWebServerRequest* r) {
     r->send(200, "text/plain; charset=utf-8", String(typer::traceText().c_str()));
   });
-  g_server.on("/api/settings", HTTP_GET, handleSettingsGet);
-  g_server.on("/api/settings", HTTP_POST, handleSettingsPost);
-  g_server.on("/api/wifi", HTTP_GET, handleWifiGet);
-  g_server.on("/api/wifi/scan", HTTP_POST, handleWifiScan);
-  g_server.on("/api/wifi/networks/add", HTTP_POST, handleNetworkAdd);
-  g_server.on("/api/wifi/networks/delete", HTTP_POST, handleNetworkDelete);
-  g_server.on("/api/wifi/ap", HTTP_POST, handleApPost);
-  g_server.on("/api/cmd", HTTP_POST, handleCmd);
-  g_server.on("/api/type", HTTP_POST, handleType, nullptr, handleTypeBody);
-  g_server.on("/api/monitor", HTTP_GET, handleMonitorGet);
-  g_server.on("/api/monitor", HTTP_POST, handleMonitorPost, nullptr, handleMonitorBody);
-  g_server.on("/api/monitor/mode", HTTP_POST, handleMonitorMode);
+  g_server.on(AsyncURIMatcher::exact("/api/settings"), HTTP_GET, handleSettingsGet);
+  g_server.on(AsyncURIMatcher::exact("/api/settings"), HTTP_POST, handleSettingsPost);
+  g_server.on(AsyncURIMatcher::exact("/api/wifi"), HTTP_GET, handleWifiGet);
+  g_server.on(AsyncURIMatcher::exact("/api/wifi/scan"), HTTP_POST, handleWifiScan);
+  g_server.on(AsyncURIMatcher::exact("/api/wifi/networks/add"), HTTP_POST, handleNetworkAdd);
+  g_server.on(AsyncURIMatcher::exact("/api/wifi/networks/delete"), HTTP_POST, handleNetworkDelete);
+  g_server.on(AsyncURIMatcher::exact("/api/wifi/ap"), HTTP_POST, handleApPost);
+  g_server.on(AsyncURIMatcher::exact("/api/identity"), HTTP_GET, handleIdentityGet);
+  g_server.on(AsyncURIMatcher::exact("/api/identity"), HTTP_POST, handleIdentityPost);
+  g_server.on(AsyncURIMatcher::exact("/api/cmd"), HTTP_POST, handleCmd);
+  g_server.on(AsyncURIMatcher::exact("/api/type"), HTTP_POST, handleType, nullptr, handleTypeBody);
+  g_server.on(AsyncURIMatcher::exact("/api/monitor"), HTTP_GET, handleMonitorGet);
+  g_server.on(AsyncURIMatcher::exact("/api/monitor"), HTTP_POST, handleMonitorPost, nullptr, handleMonitorBody);
+  g_server.on(AsyncURIMatcher::exact("/api/monitor/mode"), HTTP_POST, handleMonitorMode);
 
   g_events.onConnect([](AsyncEventSourceClient* c) { c->send(statusJson().c_str(), "status"); });
   g_server.addHandler(&g_events);
+
+  g_ws.handleHandshake(wsOriginOk);
+  g_ws.onEvent(onWsEvent);
+  g_server.addHandler(&g_ws);
 
   g_server.onNotFound([](AsyncWebServerRequest* r) { r->send(404, "text/plain", "404"); });
   g_server.begin();
@@ -562,6 +896,7 @@ void begin() {
 
 void loop() {
   static uint32_t lastSent = 0;
+  static uint32_t lastWsCleanup = 0;
   static typer::State lastState = typer::State::Idle;
 
   const typer::Status st = typer::status();
@@ -571,6 +906,11 @@ void loop() {
     g_events.send(statusJson().c_str(), "status");
     lastSent = millis();
     lastState = st.state;
+  }
+
+  if (millis() - lastWsCleanup >= 1000) {
+    g_ws.cleanupClients(2);
+    lastWsCleanup = millis();
   }
 
   if (g_restartAt && static_cast<int32_t>(millis() - g_restartAt) >= 0) ESP.restart();

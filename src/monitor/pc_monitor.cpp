@@ -280,10 +280,15 @@ void nextPage() {
 
 bool shouldShowMonitor() {
   std::lock_guard<std::mutex> lk(g_mx);
-  if (g_mode == DisplayMode::KbEmu) return false;
+  if (g_mode == DisplayMode::KbEmu || g_mode == DisplayMode::Clock) return false;
   if (g_mode == DisplayMode::Monitor) return true;
   // Auto: pokaż monitor, gdy są świeże dane z PC
   return g_tel.valid && (millis() - g_tel.lastRxMs) < kStaleMs;
+}
+
+bool shouldShowClock() {
+  std::lock_guard<std::mutex> lk(g_mx);
+  return g_mode == DisplayMode::Clock;
 }
 
 bool mailAlertEnabled() {
@@ -331,6 +336,7 @@ const char* modeId(DisplayMode m) {
     case DisplayMode::Auto: return "auto";
     case DisplayMode::KbEmu: return "kbemu";
     case DisplayMode::Monitor: return "monitor";
+    case DisplayMode::Clock: return "clock";
   }
   return "auto";
 }
@@ -340,6 +346,7 @@ bool parseMode(const char* id, DisplayMode& out) {
   if (strcmp(id, "auto") == 0) { out = DisplayMode::Auto; return true; }
   if (strcmp(id, "kbemu") == 0) { out = DisplayMode::KbEmu; return true; }
   if (strcmp(id, "monitor") == 0) { out = DisplayMode::Monitor; return true; }
+  if (strcmp(id, "clock") == 0) { out = DisplayMode::Clock; return true; }
   return false;
 }
 

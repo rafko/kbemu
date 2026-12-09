@@ -45,8 +45,9 @@ except ImportError:
 
 
 KNOWN_VID_PIDS = {
-    (0x258A, 0x1006),  # KB-Emu prod (domyślny VID/PID z include/config.h)
-    (0x046D, 0xC08B),  # KB-Emu prod (alternatywny VID/PID myszy)
+    (0x3434, 0x0933),  # Keychron V3 Max (domyślny VID/PID z include/config.h)
+    (0x258A, 0x1006),  # starszy domyślny VID/PID klawiatury
+    (0x046D, 0xC08B),  # alternatywny VID/PID myszy
     (0x303A, 0x1001),  # ESP32-S3 dev / TinyUSB
 }
 
@@ -380,7 +381,7 @@ def find_kbemu_port() -> str | None:
     ports = list(serial.tools.list_ports.comports())
     # Najpierw dopasowanie po znanym VID/PID lub nazwie produktu
     for p in ports:
-        if (p.vid, p.pid) in KNOWN_VID_PIDS or "KB-Emu" in (p.description or "") or "KB-Emu" in (p.product or ""):
+        if (p.vid, p.pid) in KNOWN_VID_PIDS or "Keychron V3 Max" in (p.description or "") or "Keychron V3 Max" in (p.product or "") or "KB-Emu" in (p.description or "") or "KB-Emu" in (p.product or ""):
             return p.device
     # Awaryjnie: ping PING -> {"kbemu":"monitor",...}
     for p in ports:

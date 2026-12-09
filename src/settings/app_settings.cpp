@@ -29,10 +29,16 @@ typer::Settings clampTyper(typer::Settings s) {
   s.charDelayMs  = clampVal<uint16_t>(s.charDelayMs, 0, 5000);
   s.jitterMs     = clampVal<uint16_t>(s.jitterMs, 0, 5000);
   s.holdMs       = clampVal<uint16_t>(s.holdMs, 1, 500);
+  s.enterDelayMs = clampVal<uint16_t>(s.enterDelayMs, 0, 5000);
   s.startDelayMs = clampVal<uint32_t>(s.startDelayMs, 0, 60000);
   s.repeatCount  = clampVal<uint16_t>(s.repeatCount, 1, 10000);
   s.repeatDurationS = clampVal<uint32_t>(s.repeatDurationS, 1, 7 * 24 * 3600);
   s.repeatGapMs  = clampVal<uint32_t>(s.repeatGapMs, 0, 3600000);
+  s.humanTypoPct   = clampVal<uint8_t>(s.humanTypoPct, 0, 15);
+  s.humanPausePct  = clampVal<uint8_t>(s.humanPausePct, 0, 100);
+  s.humanJitterPct = clampVal<uint8_t>(s.humanJitterPct, 0, 80);
+  s.humanBurstPct  = clampVal<uint8_t>(s.humanBurstPct, 0, 100);
+  if (s.spacesToTab != 2 && s.spacesToTab != 4) s.spacesToTab = 0;
   return s;
 }
 
@@ -40,7 +46,9 @@ typer::Settings clampTyper(typer::Settings s) {
 
 typer::Settings typerDefaults() {
   return {cfg::DEFAULT_CHAR_DELAY_MS, cfg::DEFAULT_JITTER_MS, cfg::DEFAULT_HOLD_MS,
-          cfg::DEFAULT_START_DELAY_MS, true, true, typer::RepeatMode::Once, 1, 60, 1000};
+          cfg::DEFAULT_ENTER_DELAY_MS, cfg::DEFAULT_START_DELAY_MS, true, true,
+          typer::RepeatMode::Once, 1, 60, 1000,
+          false, 3, 35, 45, 40, true, true, 0, false};
 }
 
 void begin() {
@@ -51,6 +59,7 @@ void begin() {
   s.charDelayMs  = p.getUShort("charDelay", d.charDelayMs);
   s.jitterMs     = p.getUShort("jitter", d.jitterMs);
   s.holdMs       = p.getUShort("hold", d.holdMs);
+  s.enterDelayMs = p.getUShort("enterDelay", d.enterDelayMs);
   s.startDelayMs = p.getULong("startDelay", d.startDelayMs);
   s.tildeDeadKey = p.getBool("tildeDead", d.tildeDeadKey);
   s.macros       = p.getBool("macros", d.macros);
@@ -61,6 +70,15 @@ void begin() {
   s.repeatCount     = p.getUShort("repCount", d.repeatCount);
   s.repeatDurationS = p.getULong("repDur", d.repeatDurationS);
   s.repeatGapMs     = p.getULong("repGap", d.repeatGapMs);
+  s.humanize        = p.getBool("humEn", d.humanize);
+  s.humanTypoPct    = p.getUChar("humTypo", d.humanTypoPct);
+  s.humanPausePct   = p.getUChar("humPause", d.humanPausePct);
+  s.humanJitterPct  = p.getUChar("humJit", d.humanJitterPct);
+  s.humanBurstPct   = p.getUChar("humBurst", d.humanBurstPct);
+  s.humanRollover   = p.getBool("humRoll", d.humanRollover);
+  s.humanMouse      = p.getBool("humMouse", d.humanMouse);
+  s.spacesToTab     = p.getUChar("sp2tab", d.spacesToTab);
+  s.resetIndent     = p.getBool("rstInd", d.resetIndent);
   p.end();
   typer::setSettings(clampTyper(s));
 }
@@ -72,6 +90,7 @@ typer::Settings saveTyper(typer::Settings s) {
   p.putUShort("charDelay", s.charDelayMs);
   p.putUShort("jitter", s.jitterMs);
   p.putUShort("hold", s.holdMs);
+  p.putUShort("enterDelay", s.enterDelayMs);
   p.putULong("startDelay", s.startDelayMs);
   p.putBool("tildeDead", s.tildeDeadKey);
   p.putBool("macros", s.macros);
@@ -79,6 +98,15 @@ typer::Settings saveTyper(typer::Settings s) {
   p.putUShort("repCount", s.repeatCount);
   p.putULong("repDur", s.repeatDurationS);
   p.putULong("repGap", s.repeatGapMs);
+  p.putBool("humEn", s.humanize);
+  p.putUChar("humTypo", s.humanTypoPct);
+  p.putUChar("humPause", s.humanPausePct);
+  p.putUChar("humJit", s.humanJitterPct);
+  p.putUChar("humBurst", s.humanBurstPct);
+  p.putBool("humRoll", s.humanRollover);
+  p.putBool("humMouse", s.humanMouse);
+  p.putUChar("sp2tab", s.spacesToTab);
+  p.putBool("rstInd", s.resetIndent);
   p.end();
   typer::setSettings(s);
   return s;
@@ -200,13 +228,13 @@ uint8_t displayMode() {
   p.begin(kNamespace, true);
   const uint8_t m = p.getUChar("dispMode", 0);
   p.end();
-  return m <= 2 ? m : 0;
+  return m <= 3 ? m : 0;
 }
 
 void saveDisplayMode(uint8_t mode) {
   Preferences p;
   p.begin(kNamespace, false);
-  p.putUChar("dispMode", mode <= 2 ? mode : 0);
+  p.putUChar("dispMode", mode <= 3 ? mode : 0);
   p.end();
 }
 
@@ -238,6 +266,77 @@ void saveMailAlertEnabled(bool enabled) {
   p.begin(kNamespace, false);
   p.putBool("mailAlert", enabled);
   p.end();
+}
+
+namespace {
+
+bool isPrintableAscii(const String& s) {
+  for (size_t i = 0; i < s.length(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x20 || c > 0x7E) return false;
+  }
+  return true;
+}
+
+bool isValidHostname(const String& s) {
+  if (s.isEmpty() || s.length() > 32) return false;
+  if (s[0] == '-' || s[s.length() - 1] == '-') return false;
+  for (size_t i = 0; i < s.length(); ++i) {
+    const char c = s[i];
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+DeviceIdentity deviceIdentity() {
+  Preferences p;
+  p.begin(kNamespace, true);
+  DeviceIdentity id;
+  id.vid = p.getUShort("usbVid", cfg::USB_ID.vid);
+  id.pid = p.getUShort("usbPid", cfg::USB_ID.pid);
+  id.manufacturer = p.getString("usbMfg", cfg::USB_MANUFACTURER);
+  id.product = p.getString("usbProd", cfg::USB_PRODUCT);
+  id.hostname = p.getString("devHost", "keychron-v3-max");
+  p.end();
+  if (id.vid == 0) id.vid = cfg::USB_ID.vid;
+  if (id.pid == 0) id.pid = cfg::USB_ID.pid;
+  if (id.manufacturer.isEmpty()) id.manufacturer = cfg::USB_MANUFACTURER;
+  if (id.product.isEmpty()) id.product = cfg::USB_PRODUCT;
+  if (!isValidHostname(id.hostname)) id.hostname = "keychron-v3-max";
+  return id;
+}
+
+String saveDeviceIdentity(const DeviceIdentity& raw) {
+  DeviceIdentity id = raw;
+  id.manufacturer.trim();
+  id.product.trim();
+  id.hostname.trim();
+  id.hostname.toLowerCase();
+
+  if (id.vid == 0) return "VID musi być w zakresie 0001–FFFF";
+  if (id.pid == 0) return "PID musi być w zakresie 0001–FFFF";
+  if (id.manufacturer.isEmpty() || id.manufacturer.length() > 32 || !isPrintableAscii(id.manufacturer)) {
+    return "Producent: 1–32 znaki ASCII";
+  }
+  if (id.product.isEmpty() || id.product.length() > 32 || !isPrintableAscii(id.product)) {
+    return "Nazwa produktu: 1–32 znaki ASCII";
+  }
+  if (!isValidHostname(id.hostname)) {
+    return "Nazwa w sieci: 1–32 znaki (małe litery a–z, cyfry 0–9, myślnik w środku)";
+  }
+
+  Preferences p;
+  p.begin(kNamespace, false);
+  p.putUShort("usbVid", id.vid);
+  p.putUShort("usbPid", id.pid);
+  p.putString("usbMfg", id.manufacturer);
+  p.putString("usbProd", id.product);
+  p.putString("devHost", id.hostname);
+  p.end();
+  return String();
 }
 
 }  // namespace appsettings

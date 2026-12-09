@@ -20,7 +20,7 @@ struct Entry {
 
 // Montuje FAT (formatuje przy pierwszym starcie). exposeMsc = wystaw hostowi jako pendrive;
 // musi być wołane PRZED USB.begin().
-bool begin(bool exposeMsc);
+bool begin(bool exposeMsc, const String& vendor = String(), const String& product = String());
 
 bool available();  // FAT zamontowany
 bool exposed();    // widoczny jako pendrive

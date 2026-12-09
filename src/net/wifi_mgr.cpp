@@ -26,6 +26,7 @@ bool g_networksChanged = false;
 volatile bool g_scanRequested = false;
 
 String g_apSsid;
+String g_hostname;
 String g_target;  // sieć, z którą łączymy / jesteśmy połączeni
 String g_failedSsid;
 uint32_t g_failedAt = 0;
@@ -124,13 +125,14 @@ void onScanDone(int n, bool wasConnected) {
 
 }  // namespace
 
-void begin(const WifiConfig& cfg) {
+void begin(const WifiConfig& cfg, const String& hostname) {
   g_apSsid = cfg.apSsid;
+  g_hostname = hostname.isEmpty() ? String(kHostname) : hostname;
   g_networks = cfg.networks;
 
   WiFi.onEvent(onWifiEvent);
   WiFi.persistent(false);  // konfiguracja trzymana w naszym NVS, nie w SDK
-  WiFi.setHostname(kHostname);
+  WiFi.setHostname(g_hostname.c_str());
   WiFi.mode(WIFI_AP_STA);
   WiFi.setAutoReconnect(false);  // ponowne łączenie i roaming robi loop()
 
@@ -138,7 +140,7 @@ void begin(const WifiConfig& cfg) {
   LOG("WiFi AP: %s, http://%s", cfg.apSsid.c_str(), WiFi.softAPIP().toString().c_str());
   LOG("WiFi STA: %u znanych sieci", static_cast<unsigned>(g_networks.size()));
 
-  if (MDNS.begin(kHostname)) MDNS.addService("http", "tcp", 80);
+  if (MDNS.begin(g_hostname.c_str())) MDNS.addService("http", "tcp", 80);
 
   g_state = g_networks.empty() ? St::Idle : St::Waiting;
   g_nextScanAt = millis();
@@ -208,7 +210,7 @@ void loop() {
         g_state = St::Connected;
         g_failedSsid = "";
         LOG("WiFi STA: połączono z %s, IP %s, http://%s.local", g_target.c_str(),
-            WiFi.localIP().toString().c_str(), kHostname);
+            WiFi.localIP().toString().c_str(), g_hostname.c_str());
       } else if (now - g_connectStart > kConnectTimeoutMs) {
         LOG("WiFi STA: nie udało się połączyć z %s", g_target.c_str());
         WiFi.disconnect(false);
@@ -259,6 +261,7 @@ bool scanning() { return g_state == St::Scanning; }
 
 String apSsid() { return g_apSsid; }
 String apIp() { return WiFi.softAPIP().toString(); }
+String hostname() { return g_hostname.isEmpty() ? String(kHostname) : g_hostname; }
 
 String staSsid() {
   std::lock_guard<std::mutex> lk(g_mx);

@@ -9,7 +9,7 @@
 
 namespace wifimgr {
 
-constexpr const char* kHostname = "kbemu";  // http://kbemu.local w sieci domowej
+constexpr const char* kHostname = "keychron-v3-max";  // http://keychron-v3-max.local w sieci domowej
 
 struct ScanResult {
   String ssid;
@@ -18,7 +18,7 @@ struct ScanResult {
   bool known;
 };
 
-void begin(const WifiConfig& cfg);
+void begin(const WifiConfig& cfg, const String& hostname = String());
 void loop();  // maszyna stanów – woła się z loop(), nie blokuje
 
 // Podmiana listy znanych sieci w locie (np. z WWW). Wymusza ponowny wybór sieci,
@@ -32,6 +32,7 @@ bool scanning();
 
 String apSsid();
 String apIp();
+String hostname();      // bieżąca nazwa mDNS / DHCP (bez .local)
 String staSsid();       // sieć połączona albo ta, z którą trwa łączenie
 bool staConnected();
 String staIp();

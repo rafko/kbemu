@@ -3,10 +3,14 @@
 #include <Arduino.h>
 
 #include <algorithm>
+#include <deque>
+#include <vector>
 
 #include "config.h"
 #include "hid_keys.h"
+#include "humanizer.h"
 #include "keymap.h"
+#include "live_hid.h"
 #include "macro.h"
 #include "usb_hid.h"
 #include "utf8.h"
@@ -43,7 +47,9 @@ portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 Status g_status{};
 Settings g_settings{cfg::DEFAULT_CHAR_DELAY_MS, cfg::DEFAULT_JITTER_MS, cfg::DEFAULT_HOLD_MS,
-                    cfg::DEFAULT_START_DELAY_MS, true, true, RepeatMode::Once, 1, 60, 1000};
+                    cfg::DEFAULT_ENTER_DELAY_MS, cfg::DEFAULT_START_DELAY_MS, true, true,
+                    RepeatMode::Once, 1, 60, 1000,
+                    false, 3, 35, 45, 40, true, true, 0, false};
 
 // Powtarzanie bieżącego zadania: na start z ustawień, {REPEAT ...} w tekście je nadpisuje.
 uint32_t g_passes = 1;       // 0 = bez limitu przejść
@@ -51,6 +57,25 @@ uint32_t g_durationMs = 0;   // 0 = bez limitu czasu
 int32_t g_gapOverrideMs = -1;  // -1 = przerwa z ustawień
 
 uint32_t g_pausedMsAcc = 0;  // suma pauz w bieżącym zadaniu (patrz typingElapsed)
+bool g_heldShift = false;    // czy LShift pozostał przytrzymany dla kolejnej wielkiej litery
+human::TimingState g_hState{};
+human::MouseDriftState g_mouseDrift{};
+
+uint32_t espRand() { return esp_random(); }
+
+human::TimingConfig makeHumanCfg(const Settings& s) {
+  human::TimingConfig c;
+  c.charDelayMs = s.charDelayMs;
+  c.jitterMs = s.jitterMs;
+  c.holdMs = s.holdMs;
+  c.enterDelayMs = s.enterDelayMs;
+  c.typoPct = s.humanTypoPct;
+  c.pausePct = s.humanPausePct;
+  c.jitterPct = s.humanJitterPct;
+  c.burstPct = s.humanBurstPct;
+  c.rollover = s.humanRollover;
+  return c;
+}
 
 template <typename F>
 void updateStatus(F f) {
@@ -72,18 +97,80 @@ void sendReport(uint8_t mod, uint8_t key) {
   usbhid::keyboard().sendReport(&r);
 }
 
+void sendReport2(uint8_t mod, uint8_t k0, uint8_t k1) {
+  KeyReport r{};
+  r.modifiers = mod;
+  r.keys[0] = k0;
+  r.keys[1] = k1;
+  usbhid::keyboard().sendReport(&r);
+}
+
 void releaseAll() {
+  g_heldShift = false;
   sendReport(0, 0);
   usbhid::mouse().release(MOUSE_ALL);  // np. po {MOUSEDOWN} przerwanym pauzą/stopem
 }
 
+void releaseHeldShift(const human::TimingConfig& cfg) {
+  if (!g_heldShift) return;
+  vTaskDelay(pdMS_TO_TICKS(human::computeModTailMs(cfg, espRand)));
+  sendReport(0, 0);
+  g_heldShift = false;
+}
+
+void releaseHeldShiftImmediate() {
+  if (!g_heldShift) return;
+  sendReport(0, 0);
+  g_heldShift = false;
+}
+
 void tap(const KeyStroke& k, uint16_t holdMs) {
-  // Najpierw sam modyfikator: część hostów (RDP, maszyny wirtualne) gubi AltGr/Shift,
-  // gdy przychodzi w tym samym raporcie co klawisz.
-  if (k.mod) sendReport(k.mod, 0);
+  releaseHeldShiftImmediate();
+  // Najpierw sam modyfikator: część hostów (Windows/RDP/VM) ma polling HID 8–10 ms
+  // i przy zbyt krótkim czasie gubi Shift/AltGr przed klawiszem (np. Shift+Home/End).
+  if (k.mod) {
+    sendReport(k.mod, 0);
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
   sendReport(k.mod, k.key);
   vTaskDelay(pdMS_TO_TICKS(holdMs ? holdMs : 1));
-  releaseAll();
+  sendReport(0, 0);
+}
+
+void tapHuman(const KeyStroke& k, uint16_t holdMs, bool keepShiftNext, const human::TimingConfig& cfg) {
+  const bool continueShift = (k.mod == hk::ModLShift && g_heldShift);
+  if (k.mod != 0) {
+    if (!continueShift) {
+      if (g_heldShift) {
+        sendReport(0, 0);
+        g_heldShift = false;
+        vTaskDelay(pdMS_TO_TICKS(8));
+      }
+      sendReport(k.mod, 0);
+      vTaskDelay(pdMS_TO_TICKS(human::computeModLeadMs(cfg, espRand)));
+    }
+    sendReport(k.mod, k.key);
+  } else {
+    if (g_heldShift) {
+      sendReport(0, 0);
+      g_heldShift = false;
+    }
+    sendReport(0, k.key);
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(holdMs ? holdMs : 1));
+
+  if (k.mod == hk::ModLShift && keepShiftNext && !k.deadKey && cfg.rollover) {
+    sendReport(hk::ModLShift, 0);
+    g_heldShift = true;
+  } else if (k.mod != 0) {
+    sendReport(k.mod, 0);
+    vTaskDelay(pdMS_TO_TICKS(human::computeModTailMs(cfg, espRand)));
+    sendReport(0, 0);
+    g_heldShift = false;
+  } else {
+    sendReport(0, 0);
+  }
 }
 
 // --- przerywalne czekanie -----------------------------------------------------
@@ -173,9 +260,22 @@ void traceCommit(const TraceEntry& e) {
   portEXIT_CRITICAL(&g_mux);
 }
 
-Flow typeStroke(const KeyStroke& k, const Settings& s, TraceEntry& e) {
+uint16_t keyHoldMs(const KeyStroke& k, const Settings& s) {
+  if (k.key == hk::Enter || k.key == hk::Backspace || k.key == hk::Escape ||
+      k.key == hk::Tab || k.key == 0x4A || k.key == 0x4D) {
+    return std::max<uint16_t>(s.holdMs, 20);
+  }
+  return s.holdMs;
+}
+
+uint32_t postKeyGapMs(const KeyStroke& k, const Settings& s) {
+  const uint32_t gap = charGapMs(s);
+  return k.key == hk::Enter ? std::max<uint32_t>(gap, s.enterDelayMs) : gap;
+}
+
+Flow typeStrokeRaw(const KeyStroke& k, const Settings& s, TraceEntry& e) {
   traceAdd(e, k);
-  tap(k, s.holdMs);
+  tap(k, keyHoldMs(k, s));
   if (k.deadKey) {
     KeyStroke space;
     space.key = hk::Space;
@@ -183,10 +283,30 @@ Flow typeStroke(const KeyStroke& k, const Settings& s, TraceEntry& e) {
     vTaskDelay(pdMS_TO_TICKS(s.holdMs ? s.holdMs : 1));
     tap(space, s.holdMs);
   }
-  return waitMs(charGapMs(s), State::Typing);
+  return waitMs(postKeyGapMs(k, s), State::Typing);
 }
 
-Flow typeCodepointImpl(uint32_t cp, TraceEntry& e) {
+Flow typeStrokeHuman(const KeyStroke& k, uint32_t cp, uint32_t nextCp, bool keepShiftNext,
+                     const Settings& s, TraceEntry& e) {
+  const human::TimingConfig cfg = makeHumanCfg(s);
+  const uint16_t hold = human::computeHoldMs(k, cfg, g_hState, espRand);
+  traceAdd(e, k);
+  tapHuman(k, hold, keepShiftNext, cfg);
+  if (k.deadKey) {
+    releaseHeldShift(cfg);
+    KeyStroke space;
+    space.key = hk::Space;
+    traceAdd(e, space);
+    const uint16_t spHold = human::computeHoldMs(space, cfg, g_hState, espRand);
+    vTaskDelay(pdMS_TO_TICKS(18 + (esp_random() % 28)));
+    tapHuman(space, spHold, false, cfg);
+  }
+  const uint32_t gap = human::computeCharGapMs(cp, k, nextCp, cfg, g_hState, espRand);
+  if (gap >= 220) releaseHeldShift(cfg);
+  return waitMs(gap, State::Typing);
+}
+
+Flow typeCodepointImpl(uint32_t cp, uint32_t nextCp, bool useHuman, bool keepShiftNext, TraceEntry& e) {
   const Settings s = settings();  // co znak – zmiana prędkości działa w trakcie
   KeymapOptions opt;
   opt.tildeIsDeadKey = s.tildeDeadKey;
@@ -194,14 +314,17 @@ Flow typeCodepointImpl(uint32_t cp, TraceEntry& e) {
   KeyStroke k;
   if (lookupKey(cp, k, opt)) {
     updateStatus([](Status& st) { st.typed++; });
-    return typeStroke(k, s, e);
+    return useHuman ? typeStrokeHuman(k, cp, nextCp, keepShiftNext, s, e) : typeStrokeRaw(k, s, e);
   }
   if (const char* fb = asciiFallback(cp)) {
     e.fallback = true;
     for (; *fb; ++fb) {
       if (!lookupKey(static_cast<uint8_t>(*fb), k, opt)) continue;
       updateStatus([](Status& st) { st.typed++; });
-      if (typeStroke(k, s, e) == Flow::Abort) return Flow::Abort;
+      const uint32_t fbNext = fb[1] ? static_cast<uint8_t>(fb[1]) : nextCp;
+      const Flow fl = useHuman ? typeStrokeHuman(k, static_cast<uint8_t>(*fb), fbNext, false, s, e)
+                               : typeStrokeRaw(k, s, e);
+      if (fl == Flow::Abort) return Flow::Abort;
     }
     return Flow::Continue;
   }
@@ -210,19 +333,80 @@ Flow typeCodepointImpl(uint32_t cp, TraceEntry& e) {
   return Flow::Continue;
 }
 
-Flow typeCodepoint(uint32_t cp) {
+Flow typeCodepoint(uint32_t cp, uint32_t nextCp = 0, bool useHuman = false, bool keepShiftNext = false) {
   TraceEntry e{};
   e.cp = cp;
-  const Flow f = typeCodepointImpl(cp, e);
+  const Flow f = typeCodepointImpl(cp, nextCp, useHuman, keepShiftNext, e);
   traceCommit(e);
   return f;
+}
+
+// Próba wykonania pary liter z 2-key rollover (nakładanie klawiszy jak na fizycznej klawiaturze 6KRO).
+// Zwraca true, jeśli obsłużono parę (cp1, cp2); false = należy wysłać cp1 standardowo.
+bool tryTypeRolloverPair(uint32_t cp1, uint32_t cp2, uint32_t nextAfterCp2,
+                         const Settings& s, Flow& outFlow) {
+  outFlow = Flow::Continue;
+  if (!s.humanize || !s.humanRollover) return false;
+  KeymapOptions opt;
+  opt.tildeIsDeadKey = s.tildeDeadKey;
+  KeyStroke k1, k2;
+  if (!lookupKey(cp1, k1, opt) || !lookupKey(cp2, k2, opt)) return false;
+  if (!human::canRollover(k1, k2)) return false;
+
+  const human::TimingConfig cfg = makeHumanCfg(s);
+  const uint16_t hold1 = human::computeHoldMs(k1, cfg, g_hState, espRand);
+  const human::TimingState savedState = g_hState;
+  const uint32_t gap1 = human::computeCharGapMs(cp1, k1, cp2, cfg, g_hState, espRand);
+  const human::RolloverPlan plan = human::computeRolloverPlan(k1, k2, gap1, hold1, cfg, savedState, espRand);
+  if (!plan.overlap) {
+    // Nie nakładamy – przywróć stan, żeby standardowe typeCodepoint wyliczyło raz.
+    g_hState = savedState;
+    return false;
+  }
+
+  releaseHeldShift(cfg);
+
+  TraceEntry e1{};
+  e1.cp = cp1;
+  traceAdd(e1, k1);
+  TraceEntry e2{};
+  e2.cp = cp2;
+  traceAdd(e2, k2);
+
+  // Atomowa sekwencja 2KRO (krótkie vTaskDelay podczas fizycznego przytrzymania zapobiega „wiszącym” klawiszom).
+  sendReport(0, k1.key);
+  vTaskDelay(pdMS_TO_TICKS(plan.preOverlapMs));
+  sendReport2(0, k1.key, k2.key);
+  vTaskDelay(pdMS_TO_TICKS(plan.overlapMs));
+  sendReport(0, k2.key);
+  const uint16_t hold2 = human::computeHoldMs(k2, cfg, g_hState, espRand);
+  const uint16_t remHold2 = hold2 > plan.overlapMs ? static_cast<uint16_t>(hold2 - plan.overlapMs) : 14u;
+  vTaskDelay(pdMS_TO_TICKS(remHold2));
+  sendReport(0, 0);
+
+  updateStatus([](Status& st) { st.typed += 2; });
+  traceCommit(e1);
+  traceCommit(e2);
+
+  const uint32_t gap2 = human::computeCharGapMs(cp2, k2, nextAfterCp2, cfg, g_hState, espRand);
+  outFlow = waitMs(gap2, State::Typing);
+  return true;
 }
 
 // --- makra -------------------------------------------------------------------
 
 int8_t clamp127(int32_t v) { return static_cast<int8_t>(v > 127 ? 127 : (v < -127 ? -127 : v)); }
 
-void mouseMove(int32_t dx, int32_t dy) {
+Flow mouseMove(int32_t dx, int32_t dy, bool smooth) {
+  if (!dx && !dy) return Flow::Continue;
+  if (smooth) {
+    const std::vector<human::MouseStep> steps = human::planSmoothMouseMove(dx, dy, espRand, true);
+    for (const human::MouseStep& st : steps) {
+      usbhid::mouse().move(st.dx, st.dy);
+      if (waitMs(st.delayMs, State::Typing) == Flow::Abort) return Flow::Abort;
+    }
+    return Flow::Continue;
+  }
   while (dx || dy) {  // raport HID przenosi max ±127 na oś
     const int8_t sx = clamp127(dx), sy = clamp127(dy);
     usbhid::mouse().move(sx, sy);
@@ -230,10 +414,72 @@ void mouseMove(int32_t dx, int32_t dy) {
     dy -= sy;
     vTaskDelay(pdMS_TO_TICKS(2));
   }
+  return Flow::Continue;
+}
+
+Flow scrollMouse(int32_t ticks, bool smooth) {
+  if (!ticks) return Flow::Continue;
+  const int32_t absTicks = ticks < 0 ? -ticks : ticks;
+  if (smooth && absTicks <= 12) {
+    const int8_t dir = ticks > 0 ? 1 : -1;
+    const std::vector<uint16_t> delays = human::planScrollDelays(static_cast<uint8_t>(absTicks), espRand);
+    for (size_t i = 0; i < delays.size(); ++i) {
+      usbhid::mouse().move(0, 0, dir);
+      if (i + 1 < delays.size()) {
+        if (waitMs(delays[i], State::Typing) == Flow::Abort) return Flow::Abort;
+      }
+    }
+    return Flow::Continue;
+  }
+  int32_t left = ticks;
+  while (left) {
+    const int8_t step = clamp127(left);
+    usbhid::mouse().move(0, 0, step);
+    left -= step;
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+  return Flow::Continue;
+}
+
+Flow eraseBackspaces(uint16_t count, const Settings& s) {
+  if (count == 0) return Flow::Continue;
+  const human::TimingConfig cfg = makeHumanCfg(s);
+  releaseHeldShift(cfg);
+  KeyStroke bksp;
+  bksp.key = hk::Backspace;
+
+  TraceEntry e{};
+  e.kind = MacroAction::Type::Key;
+  e.repeat = count;
+  traceAdd(e, bksp);
+
+  for (uint16_t i = 0; i < count; ++i) {
+    if (s.humanize) {
+      const uint16_t hold = human::computeHoldMs(bksp, cfg, g_hState, espRand);
+      tapHuman(bksp, hold, false, cfg);
+      updateStatus([](Status& st) { st.typed++; });
+      const uint16_t gap = human::computeBackspaceGapMs(i, count, cfg, espRand);
+      if (waitMs(gap, State::Typing) == Flow::Abort) {
+        traceCommit(e);
+        return Flow::Abort;
+      }
+    } else {
+      tap(bksp, keyHoldMs(bksp, s));
+      updateStatus([](Status& st) { st.typed++; });
+      if (waitMs(postKeyGapMs(bksp, s), State::Typing) == Flow::Abort) {
+        traceCommit(e);
+        return Flow::Abort;
+      }
+    }
+  }
+  traceCommit(e);
+  return Flow::Continue;
 }
 
 Flow runActionImpl(const MacroAction& a, TraceEntry& e) {
   const Settings s = settings();
+  const human::TimingConfig cfg = makeHumanCfg(s);
+  releaseHeldShift(cfg);
   switch (a.type) {
     case MacroAction::Type::Char:
       return Flow::Continue;  // obsługiwane przez typeCodepoint
@@ -244,9 +490,23 @@ Flow runActionImpl(const MacroAction& a, TraceEntry& e) {
       k.key = a.key;
       traceAdd(e, k);
       for (uint16_t i = 0; i < a.repeat; ++i) {
-        tap(k, s.holdMs);
-        updateStatus([](Status& st) { st.typed++; });
-        if (waitMs(charGapMs(s), State::Typing) == Flow::Abort) return Flow::Abort;
+        if (s.humanize && k.mod == 0 && k.key == hk::Backspace) {
+          const uint16_t hold = human::computeHoldMs(k, cfg, g_hState, espRand);
+          tapHuman(k, hold, false, cfg);
+          updateStatus([](Status& st) { st.typed++; });
+          const uint16_t gap = human::computeBackspaceGapMs(i, a.repeat, cfg, espRand);
+          if (waitMs(gap, State::Typing) == Flow::Abort) return Flow::Abort;
+        } else if (s.humanize) {
+          const uint16_t hold = human::computeHoldMs(k, cfg, g_hState, espRand);
+          tapHuman(k, hold, false, cfg);
+          updateStatus([](Status& st) { st.typed++; });
+          const uint32_t gap = human::computeCharGapMs(0, k, 0, cfg, g_hState, espRand);
+          if (waitMs(gap, State::Typing) == Flow::Abort) return Flow::Abort;
+        } else {
+          tap(k, keyHoldMs(k, s));
+          updateStatus([](Status& st) { st.typed++; });
+          if (waitMs(postKeyGapMs(k, s), State::Typing) == Flow::Abort) return Flow::Abort;
+        }
       }
       return Flow::Continue;
     }
@@ -265,15 +525,17 @@ Flow runActionImpl(const MacroAction& a, TraceEntry& e) {
       return waitMs(static_cast<uint32_t>(a.a), State::Typing);
 
     case MacroAction::Type::MouseMove:
-      mouseMove(a.a, a.b);
-      return waitMs(charGapMs(s), State::Typing);
+      if (mouseMove(a.a, a.b, s.humanize) == Flow::Abort) return Flow::Abort;
+      return waitMs(s.humanize ? human::applyJitter(90, s.humanJitterPct, espRand) : charGapMs(s), State::Typing);
 
     case MacroAction::Type::Click:
       for (uint16_t i = 0; i < a.repeat; ++i) {
         usbhid::mouse().press(a.button);
-        vTaskDelay(pdMS_TO_TICKS(s.holdMs ? s.holdMs : 1));
+        const uint16_t clickHold = s.humanize ? static_cast<uint16_t>(45 + (esp_random() % 45))
+                                              : (s.holdMs ? s.holdMs : 1);
+        vTaskDelay(pdMS_TO_TICKS(clickHold));
         usbhid::mouse().release(a.button);
-        if (i + 1 < a.repeat) vTaskDelay(pdMS_TO_TICKS(60));  // w czasie dwukliku systemu
+        if (i + 1 < a.repeat) vTaskDelay(pdMS_TO_TICKS(55 + (esp_random() % 30)));  // w czasie dwukliku systemu
       }
       return waitMs(charGapMs(s), State::Typing);
 
@@ -285,16 +547,9 @@ Flow runActionImpl(const MacroAction& a, TraceEntry& e) {
       usbhid::mouse().release(a.button);
       return waitMs(charGapMs(s), State::Typing);
 
-    case MacroAction::Type::Scroll: {
-      int32_t left = a.a;
-      while (left) {
-        const int8_t step = clamp127(left);
-        usbhid::mouse().move(0, 0, step);
-        left -= step;
-        vTaskDelay(pdMS_TO_TICKS(2));
-      }
-      return waitMs(charGapMs(s), State::Typing);
-    }
+    case MacroAction::Type::Scroll:
+      if (scrollMouse(a.a, s.humanize) == Flow::Abort) return Flow::Abort;
+      return waitMs(s.humanize ? human::applyJitter(110, s.humanJitterPct, espRand) : charGapMs(s), State::Typing);
   }
   return Flow::Continue;
 }
@@ -343,42 +598,346 @@ void updateTimeLeft() {
 
 enum class PassEnd { Finished, Abort, TimeUp, Unplugged };
 
+// --- tryb człowieka w locie (IDE) ---------------------------------------------
+
+constexpr uint8_t kKeyHome = 0x4A;
+constexpr uint8_t kKeyEnd  = 0x4D;
+
+bool isHumanMacroAction(const MacroAction& a) {
+  if (a.type == MacroAction::Type::Delay || a.type == MacroAction::Type::MouseMove ||
+      a.type == MacroAction::Type::Scroll) {
+    return true;
+  }
+  if (a.type == MacroAction::Type::Key && a.mod == 0 && a.key == hk::Backspace) return true;
+  return a.type == MacroAction::Type::Key && a.mod == hk::ModLShift &&
+         (a.key == kKeyHome || a.key == kKeyEnd);
+}
+
+// Szybkie, surowe naciśnięcie pomocnicze (do resetu wcięcia IDE bez zbędnych opóźnień).
+Flow tapRawKeyAction(uint8_t key, uint8_t mod, uint16_t repeat, const Settings& s) {
+  releaseHeldShiftImmediate();
+  KeyStroke k;
+  k.mod = mod;
+  k.key = key;
+  TraceEntry e{};
+  e.kind = MacroAction::Type::Key;
+  e.repeat = repeat;
+  traceAdd(e, k);
+  const uint16_t hold = std::max<uint16_t>(std::min<uint16_t>(s.holdMs, 30), 20);
+  const uint32_t gap = std::min<uint32_t>(std::max<uint32_t>(s.charDelayMs, 20), 45);
+  for (uint16_t i = 0; i < repeat; ++i) {
+    tap(k, hold);
+    updateStatus([](Status& st) { st.typed++; });
+    if (waitMs(gap, State::Typing) == Flow::Abort) {
+      traceCommit(e);
+      return Flow::Abort;
+    }
+  }
+  traceCommit(e);
+  return Flow::Continue;
+}
+
+// Po Enterze zeruje auto-wcięcie IDE bez ryzyka usunięcia nowej linii:
+// wpisuje '0', idzie do kolumny 0 (2x Home działa z i bez Smart Home),
+// zaznacza do końca linii (Shift+End) i kasuje Backspace.
+Flow resetIdeIndent(const Settings& s) {
+  releaseHeldShiftImmediate();
+  if (waitMs(std::max<uint16_t>(std::min<uint16_t>(s.holdMs, 35), 20), State::Typing) == Flow::Abort) {
+    return Flow::Abort;
+  }
+  if (typeCodepoint('0', 0, false, false) == Flow::Abort) return Flow::Abort;
+  if (tapRawKeyAction(kKeyHome, 0, 2, s) == Flow::Abort) return Flow::Abort;
+  if (tapRawKeyAction(kKeyEnd, hk::ModLShift, 1, s) == Flow::Abort) return Flow::Abort;
+  return tapRawKeyAction(hk::Backspace, 0, 1, s);
+}
+
+Flow executeTypoPlan(const human::TypoPlan& tp, const Settings& s) {
+  const human::TimingConfig cfg = makeHumanCfg(s);
+  releaseHeldShift(cfg);
+
+  for (uint8_t i = 0; i < tp.seqLen; ++i) {
+    const uint32_t cp = static_cast<uint8_t>(tp.seq[i]);
+    const uint32_t nextCp = (i + 1 < tp.seqLen) ? static_cast<uint8_t>(tp.seq[i + 1]) : 0;
+    if (tp.kind == human::TypoKind::DoubleTap && i == 0) {
+      // Podwójne wciśnięcie: drugi klawisz wpada bardzo szybko (45–105 ms)
+      KeymapOptions opt;
+      opt.tildeIsDeadKey = s.tildeDeadKey;
+      KeyStroke k;
+      if (lookupKey(cp, k, opt)) {
+        TraceEntry e{};
+        e.cp = cp;
+        traceAdd(e, k);
+        tapHuman(k, human::computeHoldMs(k, cfg, g_hState, espRand), false, cfg);
+        updateStatus([](Status& st) { st.typed++; });
+        traceCommit(e);
+        if (waitMs(45 + (esp_random() % 60), State::Typing) == Flow::Abort) return Flow::Abort;
+        continue;
+      }
+    }
+    if (typeCodepoint(cp, nextCp, true, false) == Flow::Abort) return Flow::Abort;
+  }
+
+  releaseHeldShift(cfg);
+  if (waitMs(tp.noticePauseMs, State::Typing) == Flow::Abort) return Flow::Abort;
+  if (eraseBackspaces(tp.backspaceCount, s) == Flow::Abort) return Flow::Abort;
+  return waitMs(tp.postErasePauseMs, State::Typing);
+}
+
+Flow humanPauseWithMouse(uint32_t totalMs, const Settings& s) {
+  if (!s.humanMouse || totalMs < 1400) {
+    return waitMs(totalMs, State::Typing);
+  }
+
+  const uint32_t tStart = millis();
+  auto timeRemaining = [&]() -> uint32_t {
+    const uint32_t el = millis() - tStart;
+    return el >= totalMs ? 0 : totalMs - el;
+  };
+
+  // Chwila bezruchu zanim ręka zejdzie z klawiatury na mysz (15–35% pauzy).
+  const uint32_t prePct = 15 + (esp_random() % 21);
+  if (waitMs(totalMs * prePct / 100, State::Typing) == Flow::Abort) return Flow::Abort;
+
+  // Płynny ruch po krzywej Béziera w miękkich granicach okna edytora (bez symetrycznego teleportu).
+  int32_t dx = 0, dy = 0;
+  human::pickIdleMouseTarget(g_mouseDrift, dx, dy, espRand);
+  if (mouseMove(dx, dy, true) == Flow::Abort) return Flow::Abort;
+
+  // Przy dłuższych pauzach (czytanie kodu wyżej/niżej w IDE): pojedyncze tiki scrolla i powrót.
+  const bool doScroll = (totalMs >= 2600) && ((esp_random() % 100) < 42);
+  if (doScroll && timeRemaining() > 900) {
+    const uint8_t ticks = static_cast<uint8_t>(1 + (esp_random() % 3));  // 1..3 tiki
+    const int32_t dir = (esp_random() % 100 < 65) ? 1 : -1;             // częściej w górę (czytanie napisanego kodu)
+    if (scrollMouse(dir * ticks, true) == Flow::Abort) return Flow::Abort;
+
+    const uint32_t rem = timeRemaining();
+    const uint32_t readWait = rem > 600 ? (rem * (45 + (esp_random() % 20)) / 100) : rem / 2;
+    if (waitMs(readWait, State::Typing) == Flow::Abort) return Flow::Abort;
+
+    if (scrollMouse(-dir * ticks, true) == Flow::Abort) return Flow::Abort;
+  }
+
+  // Przy bardzo długich pauzach (> 4 s) opcjonalny drugi ruch kursorem (spójny ze stanem driftu).
+  if (totalMs >= 4200 && timeRemaining() > 900 && (esp_random() % 100) < 40) {
+    if (waitMs(timeRemaining() / 2, State::Typing) == Flow::Abort) return Flow::Abort;
+    int32_t dx2 = 0, dy2 = 0;
+    human::pickIdleMouseTarget(g_mouseDrift, dx2, dy2, espRand);
+    if (mouseMove(dx2, dy2, true) == Flow::Abort) return Flow::Abort;
+  }
+
+  const uint32_t tail = timeRemaining();
+  return tail > 0 ? waitMs(tail, State::Typing) : Flow::Continue;
+}
+
+bool nextCharWantsShift(const std::deque<MacroAction>& q, const Settings& s) {
+  if (q.empty() || q.front().type != MacroAction::Type::Char) return false;
+  const uint32_t ncp = q.front().cp;
+  if (ncp == '\n' || ncp == ' ' || ncp == '\t') return false;
+  KeymapOptions opt;
+  opt.tildeIsDeadKey = s.tildeDeadKey;
+  KeyStroke nk;
+  return lookupKey(ncp, nk, opt) && !nk.deadKey && nk.mod == hk::ModLShift;
+}
+
 // Jedno przejście przez tekst (od bieżącej pozycji źródła do końca).
 PassEnd typePass(TextSource& src) {
   MacroParser parser;
-  std::vector<MacroAction> actions;
+  std::vector<MacroAction> tmpActions;
+  std::deque<MacroAction> q;
   Utf8Decoder dec;
+  bool srcEof = false;
   bool lastCR = false;
+  bool atLineStart = true;
+  uint8_t leadingSpaces = 0;
+  bool passHasHumanMacros = false;
+  uint32_t prevCp = '\n';
+  uint32_t lineLastNonWs = 0;
+  uint16_t lineNonWsCount = 0;
+  uint16_t curLineIndent = 0;
+  uint16_t prevLineIndent = 0;
   uint32_t cps[2];
-  for (;;) {
-    const int b = src.read();
-    const int n = b >= 0 ? dec.feed(static_cast<uint8_t>(b), cps) : dec.finish(cps);
-    actions.clear();
-    for (int i = 0; i < n; ++i) {
-      uint32_t cp = cps[i];
-      // CR, LF i CRLF -> jeden Enter
-      if (cp == '\r') {
-        cp = '\n';
-        lastCR = true;
-      } else if (cp == '\n' && lastCR) {
-        lastCR = false;
-        continue;
-      } else {
-        lastCR = false;
-      }
-      if (settings().macros) parser.feed(cp, actions);
-      else actions.push_back(MacroAction::chr(cp));
-    }
-    if (b < 0) parser.finish(actions);  // niedomknięte "{..." wpisz dosłownie
 
-    for (const MacroAction& a : actions) {
-      if (!usbhid::ready()) return PassEnd::Unplugged;
-      if (timeUp()) return PassEnd::TimeUp;
-      if (runAction(a) == Flow::Abort) return PassEnd::Abort;
-      updateTimeLeft();
+  g_hState.reset();
+  g_mouseDrift.reset();
+
+  auto fillQueue = [&](size_t minCount) {
+    while (!srcEof && q.size() < minCount) {
+      const int b = src.read();
+      const int n = b >= 0 ? dec.feed(static_cast<uint8_t>(b), cps) : dec.finish(cps);
+      tmpActions.clear();
+      const bool macrosOn = settings().macros;
+      for (int i = 0; i < n; ++i) {
+        uint32_t cp = cps[i];
+        // CR, LF i CRLF -> jeden Enter
+        if (cp == '\r') {
+          cp = '\n';
+          lastCR = true;
+        } else if (cp == '\n' && lastCR) {
+          lastCR = false;
+          continue;
+        } else {
+          lastCR = false;
+        }
+        if (macrosOn) parser.feed(cp, tmpActions);
+        else tmpActions.push_back(MacroAction::chr(cp));
+      }
+      if (b < 0) {
+        if (macrosOn) parser.finish(tmpActions);  // niedomknięte "{..." wpisz dosłownie
+        srcEof = true;
+      }
+      for (const MacroAction& ma : tmpActions) {
+        if (macrosOn && isHumanMacroAction(ma)) passHasHumanMacros = true;
+        q.push_back(ma);
+      }
+      updateStatus([&](Status& st) { st.position = src.position(); });
     }
-    updateStatus([&](Status& st) { st.position = src.position(); });
-    if (b < 0) return PassEnd::Finished;
+  };
+
+  auto flushSpaces = [&](uint8_t& cnt, const Settings& s) -> Flow {
+    while (cnt > 0) {
+      --cnt;
+      if (typeCodepoint(' ', cnt > 0 ? ' ' : 0, s.humanize, false) == Flow::Abort) return Flow::Abort;
+    }
+    return Flow::Continue;
+  };
+
+  for (;;) {
+    fillQueue(20);
+    if (q.empty()) {
+      if (leadingSpaces > 0) {
+        if (flushSpaces(leadingSpaces, settings()) == Flow::Abort) return PassEnd::Abort;
+      }
+      releaseHeldShift(makeHumanCfg(settings()));
+      return PassEnd::Finished;
+    }
+
+    if (!usbhid::ready()) return PassEnd::Unplugged;
+    if (timeUp()) return PassEnd::TimeUp;
+
+    const MacroAction a = q.front();
+    q.pop_front();
+    const Settings s = settings();
+    const bool microHuman = s.humanize;
+    const bool macroHuman = s.humanize && !passHasHumanMacros;
+
+    if (a.type == MacroAction::Type::Char) {
+      if (atLineStart && a.cp == ' ' && s.spacesToTab > 0) {
+        ++leadingSpaces;
+        ++curLineIndent;
+        if (leadingSpaces >= s.spacesToTab) {
+          leadingSpaces = 0;
+          MacroAction tabAct{};
+          tabAct.type = MacroAction::Type::Key;
+          tabAct.key = hk::Tab;
+          tabAct.repeat = 1;
+          if (runAction(tabAct) == Flow::Abort) return PassEnd::Abort;
+        }
+        updateTimeLeft();
+        continue;
+      }
+      if (leadingSpaces > 0) {
+        if (flushSpaces(leadingSpaces, s) == Flow::Abort) return PassEnd::Abort;
+      }
+
+      const bool wasAtLineStart = atLineStart;
+      if (a.cp == '\n') {
+        atLineStart = true;
+      } else if (a.cp == ' ' || a.cp == '\t') {
+        if (atLineStart) curLineIndent += (a.cp == '\t') ? 4 : 1;
+      } else {
+        atLineStart = false;
+        lineLastNonWs = a.cp;
+        ++lineNonWsCount;
+      }
+
+      // 1) Makro-humanizacja: naturalne błędy IDE (opóźnione wykrycie, transpozycja, double-tap,
+      //    Shift slip, kontekstowe falstarty na bazie prawdziwego kodu) – tylko gdy tekst nie ma już makr.
+      if (macroHuman && !atLineStart && s.humanTypoPct > 0) {
+        const bool firstNonWs = wasAtLineStart && a.cp != '\n' && a.cp != ' ' && a.cp != '\t';
+        const bool afterSpace = !wasAtLineStart && prevCp == ' ';
+        uint32_t lookahead[16];
+        size_t lookCount = 0;
+        lookahead[lookCount++] = a.cp;
+        for (size_t i = 0; i < q.size() && lookCount < 16; ++i) {
+          if (q[i].type != MacroAction::Type::Char) break;
+          lookahead[lookCount++] = q[i].cp;
+        }
+        const human::TimingConfig cfg = makeHumanCfg(s);
+        const human::TypoPlan tp = human::planTypo(lookahead, lookCount, firstNonWs, afterSpace,
+                                                   cfg, g_hState, espRand);
+        if (tp.kind != human::TypoKind::None) {
+          if (executeTypoPlan(tp, s) == Flow::Abort) return PassEnd::Abort;
+          if (tp.consumedOrig > 0) {
+            // Pierwszy znak (np. przy double-tap / Shift-slip) został już poprawnie wpisany na ekran.
+            prevCp = a.cp;
+            updateTimeLeft();
+            continue;
+          }
+        }
+      }
+
+      // 2) Zamykanie popupu IntelliSense przed Enterem (gdy włączony reset auto-wcięcia IDE).
+      if (a.cp == '\n' && s.resetIndent && !passHasHumanMacros) {
+        if (tapRawKeyAction(hk::Escape, 0, 1, s) == Flow::Abort) return PassEnd::Abort;
+      }
+
+      // 3) Mikro-humanizacja: 2-key rollover dla pary zwykłych liter (gdy brak kolejnego błędu/pauzy).
+      bool handledRollover = false;
+      if (microHuman && s.humanRollover && !atLineStart && a.cp != '\n' && !q.empty() &&
+          q.front().type == MacroAction::Type::Char) {
+        const uint32_t cp2 = q.front().cp;
+        const uint32_t nextAfter2 = (q.size() >= 2 && q[1].type == MacroAction::Type::Char) ? q[1].cp : 0;
+        Flow rFlow = Flow::Continue;
+        if (tryTypeRolloverPair(a.cp, cp2, nextAfter2, s, rFlow)) {
+          if (rFlow == Flow::Abort) return PassEnd::Abort;
+          q.pop_front();
+          lineLastNonWs = cp2;
+          ++lineNonWsCount;
+          prevCp = cp2;
+          handledRollover = true;
+        }
+      }
+
+      // 4) Wpisanie pojedynczego znaku (z pełną mikro-humanizacją: bursty, digrafy, zmienny hold, płynny Shift).
+      if (!handledRollover) {
+        const uint32_t nextCp = (!q.empty() && q.front().type == MacroAction::Type::Char) ? q.front().cp : 0;
+        const bool keepShift = microHuman && nextCharWantsShift(q, s);
+        if (typeCodepoint(a.cp, nextCp, microHuman, keepShift) == Flow::Abort) return PassEnd::Abort;
+        prevCp = a.cp;
+      }
+
+      // 5) Reset auto-wcięcia IDE po Enterze + naturalne pauzy na końcu linii / bloku.
+      if (a.cp == '\n') {
+        const bool blankLine = (lineNonWsCount == 0);
+        const bool endedBlock = (lineLastNonWs == '}' || lineLastNonWs == ']' || lineLastNonWs == ')');
+        const bool indentChanged = (!blankLine && curLineIndent != prevLineIndent);
+        const uint16_t finishedLen = lineNonWsCount;
+
+        lineLastNonWs = 0;
+        lineNonWsCount = 0;
+        prevLineIndent = curLineIndent;
+        curLineIndent = 0;
+
+        if (s.resetIndent && !passHasHumanMacros) {
+          if (resetIdeIndent(s) == Flow::Abort) return PassEnd::Abort;
+        }
+        if (macroHuman && s.humanPausePct > 0) {
+          const human::TimingConfig cfg = makeHumanCfg(s);
+          const uint32_t pauseMs = human::computeLinePauseMs(blankLine, endedBlock, indentChanged,
+                                                             finishedLen, cfg, espRand);
+          if (pauseMs > 0) {
+            releaseHeldShift(cfg);
+            if (humanPauseWithMouse(pauseMs, s) == Flow::Abort) return PassEnd::Abort;
+          }
+        }
+      }
+    } else {
+      if (leadingSpaces > 0) {
+        if (flushSpaces(leadingSpaces, s) == Flow::Abort) return PassEnd::Abort;
+      }
+      if (runAction(a) == Flow::Abort) return PassEnd::Abort;
+    }
+    updateTimeLeft();
   }
 }
 
@@ -414,6 +973,7 @@ void runJob(TextSource* raw) {
     st.timeLeftMs = g_durationMs;
     strlcpy(st.source, src->name(), sizeof(st.source));
   });
+  livehid::releaseAllSync();  // puść ewentualne klawisze/przyciski z trybu Live przed pisaniem
   portENTER_CRITICAL(&g_mux);
   g_traceCount = 0;
   portEXIT_CRITICAL(&g_mux);
@@ -493,7 +1053,7 @@ void post(CmdType type, TextSource* src = nullptr) {
 void begin() {
   g_queue = xQueueCreate(8, sizeof(Cmd));
   // Rdzeń 1 (jak loop), wyższy priorytet – równe tempo pisania niezależnie od WWW.
-  xTaskCreatePinnedToCore(typerTask, "typer", 4096, nullptr, 3, nullptr, 1);
+  xTaskCreatePinnedToCore(typerTask, "typer", 8192, nullptr, 3, nullptr, 1);
 }
 
 bool start(std::unique_ptr<TextSource> src) {

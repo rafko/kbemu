@@ -16,6 +16,7 @@ struct Settings {
   uint16_t charDelayMs;
   uint16_t jitterMs;
   uint16_t holdMs;
+  uint16_t enterDelayMs;
   uint32_t startDelayMs;
   bool tildeDeadKey;
   bool macros;  // {ENTER}, {DELAY 500}, {MOUSE 10 0}... (wyłączone = tekst dosłownie)
@@ -24,6 +25,16 @@ struct Settings {
   uint16_t repeatCount;      // dla Count
   uint32_t repeatDurationS;  // dla Duration: jak długo pisać (czas pauzy się nie liczy)
   uint32_t repeatGapMs;      // przerwa między powtórzeniami
+  // Tryb człowieka w locie i konwersja wcięć
+  bool humanize;
+  uint8_t humanTypoPct;      // 0..15 % szans na literówkę + Backspace
+  uint8_t humanPausePct;     // 0..100 % szans na dłuższy przestój na końcu linii/bloku
+  uint8_t humanJitterPct;    // 0..80 % losowość +/- dla przestojów i przerw
+  uint8_t humanBurstPct;     // 0..100 % siła falowania tempa (bursts) i mikro-pauz kontekstowych
+  bool humanRollover;        // 2-key rollover (lekkie nachodzenie klawiszy) i płynny Shift
+  bool humanMouse;           // płynne ruchy myszą (krzywa Béziera) i scroll podczas przestojów
+  uint8_t spacesToTab;       // 0 = wył., 2 lub 4 = zamień wiodące spacje na Tab
+  bool resetIndent;          // po Enter zeruj auto-wcięcie IDE (0 + 2x Home + Shift+End + Bksp)
 };
 
 enum class State : uint8_t { Idle, Countdown, Typing, Paused };

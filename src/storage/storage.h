@@ -20,7 +20,7 @@ struct FileInfo {
 };
 
 // exposeUsb = pendrive widoczny w komputerze; wołać PRZED USB.begin().
-void begin(bool exposeUsb);
+void begin(bool exposeUsb, const String& usbVendor = String(), const String& usbProduct = String());
 
 bool available(Vol v);
 bool writable(Vol v);         // false dla pendrive'a: zapisuje tylko komputer
@@ -41,5 +41,7 @@ String sanitizeName(const String& name);
 
 // Źródło tekstu do pisania, czytane strumieniowo. nullptr, jeśli nie da się otworzyć.
 std::unique_ptr<TextSource> openSource(Vol v, const String& name);
+// Wewnętrzne otwieranie konkretnej ścieżki (np. ukrytego bufora "/.type.tmp").
+std::unique_ptr<TextSource> openPath(Vol v, const String& path, const String& displayName);
 
 }  // namespace storage
