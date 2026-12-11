@@ -940,22 +940,45 @@ def read_msf_unread(msf_path: Path) -> int | None:
         return None
 
 
-def load_folder_cache(profile: Path) -> dict[str, int]:
-    """Wczytuje folderCache.json jako mapę znormalizowana_ścieżka_msf -> totalUnreadMsgs."""
+def load_folder_cache(profile: Path) -> tuple[dict[str, int], float]:
+    """
+    Wczytuje folderCache.json jako mapę dokładna_ścieżka_msf -> totalUnreadMsgs
+    oraz zwraca mtime pliku (0.0, gdy brak).
+    """
     cache_file = profile / "folderCache.json"
-    if not cache_file.is_file():
-        return {}
     try:
+        mtime = cache_file.stat().st_mtime
         data = json.loads(cache_file.read_text(encoding="utf-8", errors="ignore"))
     except Exception:
-        return {}
+        return {}, 0.0
     out: dict[str, int] = {}
     if isinstance(data, dict):
         for k, v in data.items():
             if isinstance(v, dict) and isinstance(v.get("totalUnreadMsgs"), int):
-                norm = k.replace("\\", "/").lower()
-                out[norm] = max(0, v["totalUnreadMsgs"])
-    return out
+                out[k] = max(0, v["totalUnreadMsgs"])
+    return out, mtime
+
+
+def folder_cache_lookup(cache: dict[str, int], msf: Path, fuzzy: bool = False) -> int | None:
+    """
+    Szuka wpisu folderu w folderCache.json. Najpierw dokładna ścieżka (natywna Windows
+    albo /mnt/<dysk>/... z WSL przepisana na <DYSK>:\\...). folderCache.json potrafi
+    trzymać stare wpisy różniące się tylko wielkością liter (np. Thunderbird vs thunderbird),
+    dlatego dopasowanie bez rozróżniania wielkości liter jest tylko awaryjne (fuzzy=True).
+    """
+    candidates = [str(msf)]
+    wm = re.match(r"^/mnt/([a-zA-Z])/(.*)$", msf.as_posix())
+    if wm:
+        candidates.append(f"{wm.group(1).upper()}:\\" + wm.group(2).replace("/", "\\"))
+    for c in candidates:
+        if c in cache:
+            return cache[c]
+    if fuzzy:
+        tail = "/".join(msf.parts[-3:]).lower()
+        for ck, cv in cache.items():
+            if ck.replace("\\", "/").lower().endswith(tail):
+                return cv
+    return None
 
 
 class ThunderbirdNtfntfMonitor:
@@ -1008,18 +1031,22 @@ class ThunderbirdNtfntfMonitor:
         """Zwraca listę (account_id, folder_path, unread_count) dla diagnostyki."""
         if not self.profile or not self.ntfntf_found or not self._global_enabled:
             return []
-        cache = load_folder_cache(self.profile)
+        cache, cache_mtime = load_folder_cache(self.profile)
         rows: list[tuple[str, str, int]] = []
         for acc_id, fpath, msf in self._watched_msf:
             cnt = read_msf_unread(msf)
+            # Thunderbird zapisuje .msf leniwie: zmiana flagi "przeczytane" może siedzieć
+            # w pamięci godzinami, a folderCache.json jest zapisywany częściej. Gdy cache
+            # jest nowszy niż .msf, ufamy cache (to ta sama liczba, którą pokazuje TB).
+            try:
+                msf_mtime = msf.stat().st_mtime
+            except OSError:
+                msf_mtime = 0.0
+            cached = folder_cache_lookup(cache, msf, fuzzy=cnt is None)
+            if cached is not None and (cnt is None or cache_mtime > msf_mtime):
+                cnt = cached
             if cnt is None:
-                # Spróbuj z folderCache.json po dopasowaniu końcówki ścieżki
-                tail = "/".join(msf.parts[-3:]).lower()
                 cnt = 0
-                for ck, cv in cache.items():
-                    if ck.endswith(tail):
-                        cnt = cv
-                        break
             rows.append((acc_id, fpath, cnt))
         return rows
 

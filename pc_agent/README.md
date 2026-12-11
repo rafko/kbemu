@@ -33,6 +33,8 @@ python kbemu_monitor.py --dry-run --lhm-debug
 
 Agent automatycznie szuka profilu Thunderbirda (Windows, WSL przez `/mnt/c/Users/...`, Linux), odczytuje ustawienia dodatku **NTFNTF** (`ntfntf@dan-sullivan.co.uk`) z jego bazy IndexedDB i zlicza nieprzeczytane wiadomości **tylko z folderów włączonych w NTFNTF**.
 
+Liczba nieprzeczytanych w folderze pochodzi z pliku `.msf` albo z `folderCache.json`, zależnie od tego, który plik jest nowszy. Thunderbird zapisuje `.msf` z opóźnieniem, więc oznaczenie maila jako przeczytanego może przez długi czas istnieć tylko w pamięci programu. Bez tego wyboru licznik mógłby pokazywać „wiszącą” nieprzeczytaną wiadomość. Lista maili na karcie **Poczta** zawsze pochodzi z `.msf`.
+
 Możesz szybko sprawdzić wykryte foldery i liczby:
 
 ```bash
